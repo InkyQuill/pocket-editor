@@ -922,9 +922,12 @@ class ReviewInteractionTest {
             }
         }
 
-        compose.onNodeWithTag("signal-warning").performClick()
+        val warningChip = compose.onNodeWithTag("signal-warning")
+        compose.onNodeWithTag("signal-note").assertIsSelected()
+        // Exercise the state change without a coordinate tap while the keyboard moves the dialog.
+        warningChip.performSemanticsAction(SemanticsActions.OnClick) { it() }
 
-        compose.onNodeWithTag("signal-warning").assertIsSelected()
+        warningChip.assertIsSelected()
         compose.runOnIdle { assertEquals(listOf(SignalType.WARNING), typeWrites) }
     }
 
