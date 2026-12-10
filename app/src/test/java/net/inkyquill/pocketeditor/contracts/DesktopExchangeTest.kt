@@ -1,5 +1,8 @@
 package net.inkyquill.pocketeditor.contracts
 
+import com.networknt.schema.InputFormat
+import com.networknt.schema.SchemaRegistry
+import com.networknt.schema.SpecificationVersion
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.serialization.json.Json
@@ -79,11 +82,33 @@ class DesktopExchangeTest {
             return
         }
         val input = File(exchangeDir, "input.json")
-        val output = computeOutput(Json.parseToJsonElement(input.readText()).jsonObject)
+        val root = Json.parseToJsonElement(input.readText()).jsonObject
+        root["manifestCases"]?.let { assertManifestV1Schemas(it.jsonArray) }
+        val output = computeOutput(root)
         val outputFile = File(exchangeDir, "output.json")
         // Written only after every case above has been computed successfully.
         outputFile.writeText(prettyJson.encodeToString(JsonElement.serializer(), output) + "\n")
         assertEquals(output, Json.parseToJsonElement(outputFile.readText()).jsonObject)
+    }
+
+    private fun assertManifestV1Schemas(cases: JsonArray) {
+        assertTrue(cases.isNotEmpty(), "Manifest contract fixtures must not be empty")
+        val limerickPath = requireNotNull(System.getenv("GALLEY_MANIFEST_V1_SCHEMA")) {
+            "The manifest exchange requires the Limerick v1 schema path"
+        }
+        val pocketSchema = requireNotNull(javaClass.getResource("/manifest-v1.schema.json")).readText()
+        val limerickSchema = File(limerickPath).readText()
+        for ((editor, schemaText) in listOf("Pocket Editor" to pocketSchema, "Limerick" to limerickSchema)) {
+            // Both schemas use the same ID, so validate in independent registries.
+            val registry = SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12)
+            val schema = registry.getSchema(schemaText, InputFormat.JSON)
+            for (entry in cases) {
+                val case = entry.jsonObject
+                val errors = schema.validate(case.string("manifest"), InputFormat.JSON)
+                assertTrue(errors.isEmpty()) { "$editor rejected ${case.string("name")}: $errors" }
+            }
+        }
+        assertEquals(Json.parseToJsonElement(limerickSchema), Json.parseToJsonElement(pocketSchema))
     }
 
     private fun assertFixtureAnchorsAreRegenerable(root: JsonObject) {

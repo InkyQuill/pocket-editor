@@ -50,8 +50,7 @@
       "additionalProperties": false,
       "required": [
         "id",
-        "path",
-        "title"
+        "path"
       ],
       "properties": {
         "id": {
@@ -61,7 +60,7 @@
           "$ref": "#/$defs/direct_child_path"
         },
         "title": {
-          "type": "string"
+          "type": ["string", "null"]
         }
       }
     }
