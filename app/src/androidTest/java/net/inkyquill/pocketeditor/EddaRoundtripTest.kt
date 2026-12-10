@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import net.inkyquill.pocketeditor.edda.EddaLocation
 import net.inkyquill.pocketeditor.book.BookManifest
 import net.inkyquill.pocketeditor.book.ChapterEntry
@@ -15,6 +16,7 @@ import java.util.UUID
 import net.inkyquill.pocketeditor.load.ProgressiveLoadPhase
 import net.inkyquill.pocketeditor.reader.ReaderLoadState
 import net.inkyquill.pocketeditor.review.ReviewJson
+import net.inkyquill.pocketeditor.sync.SyncStatus
 import net.inkyquill.pocketeditor.sync.SyncTrigger
 import net.inkyquill.pocketeditor.storage.BookPaths
 import net.inkyquill.pocketeditor.ui.books.ManifestAction
@@ -97,6 +99,20 @@ class EddaRoundtripTest {
             val legacyBytes = c.bookPaths.manifest(legacy.bookId).readBytes()
             for ((book, remove) in listOf(legacy to false, duplicate to true)) {
                 withTimeout(60_000) {
+                    // A loaded book can still be publishing its first review into the cache.
+                    // Saved is reported after that publication has been acknowledged.
+                    val status = c.syncEngine.status(book.bookId)
+                    val ready = withTimeoutOrNull(45_000) {
+                        // Saved is also the default before the worker starts. Observe the fixture first.
+                        while (c.bookStore.readReview(book.bookId, "chapter-01.review.json")?.signals?.size != 1) {
+                            delay(200)
+                        }
+                        status.first { it == SyncStatus.Saved }
+                    }
+                    check(ready != null) {
+                        val action = if (remove) "duplicate removal" else "legacy upgrade"
+                        "Initial review sync did not finish before $action (sync=${status.first()::class.simpleName})"
+                    }
                     var done = false
                     while (!done) {
                         try {
