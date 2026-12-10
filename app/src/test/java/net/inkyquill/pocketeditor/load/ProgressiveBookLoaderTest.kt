@@ -518,6 +518,7 @@ class ProgressiveBookLoaderTest {
         assertEquals(listOf("A.md", "a.md", "b.md"), installer.seed.manifest.chapters.map(ChapterEntry::path))
         assertEquals(listOf(CHAPTER_B, CHAPTER_A_UPPER, CHAPTER_A_LOWER), installer.seed.manifest.chapters.map(ChapterEntry::id))
         assertTrue(installer.seed.rawBinder)
+        assertEquals(BookPaths.SPINE_NAME, installer.seed.manifestName)
         assertEquals(listOf(1, 1, 1), installer.seed.files.map(ProgressiveLoadFileEntity::priority))
     }
 
@@ -538,6 +539,37 @@ class ProgressiveBookLoaderTest {
         assertEquals(listOf("z.md", "a.md"), installer.seed.files.map(ProgressiveLoadFileEntity::path))
         assertFalse(installer.seed.rawBinder)
         assertEquals(listOf("disk:/Book/.pocket-editor.json"), gateway.downloadedPaths)
+    }
+
+    @Test
+    fun `spine takes precedence over legacy and preserves an empty book identity`() = runTest {
+        val spinePath = "disk:/Book/.spine"
+        val bytes = BookManifest.encode(BookManifest(bookId = BOOK_ID, title = "Книга")).encodeToByteArray()
+        val gateway = CountingGateway(
+            listOf(entry(".spine", "sp"), entry(".pocket-editor.json", "old"), entry("unlisted.md", "r")),
+            mapOf(spinePath to RemoteFile(spinePath, bytes, "sp")),
+        )
+        val installer = RecordingInstaller()
+
+        ProgressiveBookLoader.builderOnly(gateway, EmptyLoads, installer).start("disk:/Book")
+
+        assertEquals(BOOK_ID, installer.seed.manifest.bookId)
+        assertTrue(installer.seed.files.isEmpty())
+        assertFalse(installer.seed.rawBinder)
+        assertEquals(listOf(spinePath), gateway.downloadedPaths)
+    }
+
+    @Test
+    fun `malformed spine never falls back to legacy or raw discovery`() = runTest {
+        val spinePath = "disk:/Book/.spine"
+        val gateway = CountingGateway(
+            listOf(entry(".spine", "sp"), entry(".pocket-editor.json", "old"), entry("unlisted.md", "r")),
+            mapOf(spinePath to RemoteFile(spinePath, "{}".encodeToByteArray(), "sp")),
+        )
+        assertThrows<net.inkyquill.pocketeditor.yandex.YandexDiskError.InvalidRemote> {
+            ProgressiveBookLoader.builderOnly(gateway, EmptyLoads, RecordingInstaller()).start("disk:/Book")
+        }
+        assertEquals(listOf(spinePath), gateway.downloadedPaths)
     }
 
     @Test

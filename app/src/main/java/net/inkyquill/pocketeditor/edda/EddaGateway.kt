@@ -75,20 +75,49 @@ class EddaGateway(private val client: EddaClient) : BookGateway {
         return bytes.sha256()
     }
     override suspend fun uploadManifestConditionally(rootPath: String, bytes: ByteArray, expected: RemoteFile?, ownedLock: SyncLock, beforeTransaction: suspend () -> Boolean): String {
+        return uploadNamedManifestConditionally(rootPath, BookPaths.MANIFEST_NAME, bytes, expected, ownedLock, beforeTransaction)
+    }
+    override suspend fun uploadNamedManifestConditionally(rootPath: String, name: String, bytes: ByteArray, expected: RemoteFile?, ownedLock: SyncLock, beforeTransaction: suspend () -> Boolean): String {
+        require(BookPaths.isManifestName(name))
         val root = EddaLocation.parse(rootPath)
         val session = owned(root, ownedLock)
-        val entry = session.version.entries.singleOrNull { it.path == root.child(BookPaths.MANIFEST_NAME).path }
+        if (name == BookPaths.MANIFEST_NAME && session.version.entries.any { it.path == root.child(BookPaths.SPINE_NAME).path }) {
+            throw YandexDiskError.PublicationPreconditionFailed()
+        }
+        val entry = session.version.entries.singleOrNull { it.path == root.child(name).path }
         if ((expected == null) != (entry == null) || (expected != null && entry?.sha256 != expected.revision)) {
-            throw YandexDiskError.ConcurrentRemoteChange(entry?.let { RemoteFile(root.child(BookPaths.MANIFEST_NAME).root, client.download(root, session.version, it), it.sha256) })
+            throw YandexDiskError.ConcurrentRemoteChange(entry?.let { RemoteFile(root.child(name).root, client.download(root, session.version, it), it.sha256) })
         }
         if (!beforeTransaction()) throw YandexDiskError.PublicationPreconditionFailed()
-        val next = replace(root, session.version, BookPaths.MANIFEST_NAME, bytes)
+        val next = replace(root, session.version, name, bytes)
         sessions[root.root] = session.copy(version = next)
         return bytes.sha256()
     }
     override suspend fun recoverManifestPublication(rootPath: String, ownedLock: SyncLock) {
         owned(EddaLocation.parse(rootPath), ownedLock) // Edda publication is one atomic version transaction.
     }
+    override suspend fun recoverNamedManifestPublication(rootPath: String, name: String, ownedLock: SyncLock) {
+        require(BookPaths.isManifestName(name))
+        recoverManifestPublication(rootPath, ownedLock)
+    }
+    override suspend fun manageRemoteManifest(rootPath: String, expectedRevision: String, expectedLegacyRevision: String, removeDuplicate: Boolean) {
+        val root = EddaLocation.parse(rootPath)
+        val current = client.version(root)
+        if (lockIn(root, current) != null) throw YandexDiskError.LockHeld()
+        val legacyPath = root.child(BookPaths.MANIFEST_NAME).path
+        val spinePath = root.child(BookPaths.SPINE_NAME).path
+        val legacy = current.entries.singleOrNull { it.path == legacyPath && it.kind == "file" }
+            ?: throw YandexDiskError.PublicationPreconditionFailed()
+        val spine = current.entries.singleOrNull { it.path == spinePath }
+        val active = if (removeDuplicate) spine else legacy
+        if (active?.kind != "file" || active.sha256 != expectedRevision || legacy.sha256 != expectedLegacyRevision || (!removeDuplicate && spine != null)) {
+            throw YandexDiskError.PublicationPreconditionFailed()
+        }
+        val entries = if (removeDuplicate) current.entries.filterNot { it.path == legacyPath }
+            else current.entries.map { if (it.path == legacyPath) it.copy(path = spinePath) else it }
+        client.publish(root, current, entries, UUID.randomUUID().toString())
+    }
+
     override suspend fun releaseOwnedLock(rootPath: String, ownedLock: SyncLock) {
         val root = EddaLocation.parse(rootPath)
         try { removeLock(root, ownedLock) } finally { sessions.remove(root.root) }

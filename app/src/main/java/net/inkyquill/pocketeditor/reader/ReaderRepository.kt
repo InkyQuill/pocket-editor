@@ -358,7 +358,7 @@ class ReaderRepository(
     ): PendingDeletion = withContext(ioDispatcher) {
         var changedPath: String? = null
         val token = mutations.withBookShared(bookId) {
-            withReview(BookPaths.MANIFEST_NAME) {
+            withReview(bookStore.manifestName(bookId)) {
                 val chapter = chapter(bookId, chapterId)
                 val path = resolveReviewPath(bookId, chapter.path)
                 withReview(path) {
@@ -423,7 +423,7 @@ class ReaderRepository(
         versions: Map<ContentKey, Long>,
         reviewEnabled: Boolean,
     ): List<Long> = buildList {
-        add(versions[ContentKey(bookId, BookPaths.MANIFEST_NAME)] ?: 0L)
+        add(versions[ContentKey(bookId, bookStore.manifestName(bookId))] ?: 0L)
         add(versions[ContentKey(bookId, sourcePath)] ?: 0L)
         if (reviewEnabled) BookPaths.reviewCandidates(sourcePath).forEach { add(versions[ContentKey(bookId, it)] ?: 0L) }
     }

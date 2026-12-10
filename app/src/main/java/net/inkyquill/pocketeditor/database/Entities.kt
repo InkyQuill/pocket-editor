@@ -14,6 +14,9 @@ data class BookRootEntity(
     @ColumnInfo(name = "remote_root_path") val remoteRootPath: String?,
     @ColumnInfo(name = "local_directory") val localDirectory: String,
     @ColumnInfo(name = "registered_at") val registeredAt: Long,
+    @ColumnInfo(name = "manifest_name", defaultValue = "'.pocket-editor.json'")
+    val manifestName: String = net.inkyquill.pocketeditor.storage.BookPaths.MANIFEST_NAME,
+    @ColumnInfo(name = "legacy_manifest_present", defaultValue = "0") val legacyManifestPresent: Boolean = false,
 )
 
 @Entity(tableName = "remote_revisions", primaryKeys = ["book_id", "path"])

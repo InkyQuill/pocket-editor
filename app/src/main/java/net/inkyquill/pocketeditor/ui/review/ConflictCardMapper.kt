@@ -3,7 +3,6 @@ package net.inkyquill.pocketeditor.ui.review
 import net.inkyquill.pocketeditor.merge.RecordValue
 import net.inkyquill.pocketeditor.book.BookManifest
 import net.inkyquill.pocketeditor.book.ChapterEntry
-import net.inkyquill.pocketeditor.storage.BookPaths
 import net.inkyquill.pocketeditor.sync.SyncConflict
 
 data class ManifestSpineDiff(
@@ -29,9 +28,9 @@ object ConflictCardMapper {
             is SyncConflict.Manifest -> {
                 val previews = manifestPreviews(conflict.local, conflict.remote)
                 listOf(ConflictCard(
-                    key = "manifest:${BookPaths.MANIFEST_NAME}",
-                    path = BookPaths.MANIFEST_NAME,
-                    recordId = BookPaths.MANIFEST_NAME,
+                    key = "manifest:${conflict.path}",
+                    path = conflict.path,
+                    recordId = conflict.path,
                     identity = conflict.identity,
                     localPreview = previews.first,
                     yandexPreview = previews.second,

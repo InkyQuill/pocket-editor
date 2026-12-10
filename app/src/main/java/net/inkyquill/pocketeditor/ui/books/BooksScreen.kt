@@ -83,8 +83,42 @@ fun BooksScreen(
     renameError: String? = null,
     sourceDescription: (String) -> String = { it },
     hasSourceAccount: Boolean = signedIn,
+    onManageManifest: suspend (String, ManifestAction) -> Boolean = { _, _ -> false },
+    manifestError: String? = null,
 ) {
     val scope = rememberCoroutineScope()
+    var confirmManifestId by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmManifestAction by rememberSaveable { mutableStateOf<ManifestAction?>(null) }
+    var manifestBusy by remember { mutableStateOf(false) }
+    var manifestFailed by remember { mutableStateOf(false) }
+    val confirming = books.singleOrNull { it.bookId == confirmManifestId }
+    val action = confirmManifestAction
+    if (confirming != null && action != null && confirming.manifestAction == action) {
+        val removal = action == ManifestAction.REMOVE_DUPLICATE
+        AlertDialog(
+            onDismissRequest = { if (!manifestBusy) confirmManifestId = null },
+            title = { Text(if (removal) "Удалить старое оглавление?" else "Обновить оглавление до .spine?") },
+            text = { Column {
+                Text(if (removal) ".spine уже используется. Будет удалён только .pocket-editor.json."
+                    else "Имя оглавления изменится, содержимое, главы и рецензии сохранятся.")
+                if (manifestFailed) Text(manifestError ?: "Не удалось изменить оглавление.", color = MaterialTheme.colorScheme.error)
+            } },
+            confirmButton = {
+                Button(enabled = !manifestBusy, onClick = {
+                    manifestBusy = true
+                    manifestFailed = false
+                    scope.launch {
+                        try {
+                            if (onManageManifest(confirming.bookId, action)) confirmManifestId = null
+                            else manifestFailed = true
+                        } finally { manifestBusy = false }
+                    }
+                }, modifier = Modifier.testTag("confirm-manifest-action")) { Text(if (removal) "Удалить" else "Обновить") }
+            },
+            dismissButton = { TextButton(enabled = !manifestBusy, onClick = { confirmManifestId = null }) { Text("Отмена") } },
+        )
+    }
+
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
     var renameTitle by rememberSaveable { mutableStateOf("") }
     var savingName by remember { mutableStateOf(false) }
@@ -192,6 +226,11 @@ fun BooksScreen(
                                 onForget = { onRequestForget(book.bookId) },
                                 onRetry = { onRetryBook(book.bookId) },
                                 onRename = { renameTitle = book.title; renameFailed = false; renameId = book.bookId },
+                                onManageManifest = {
+                                    manifestFailed = false
+                                    confirmManifestAction = book.manifestAction
+                                    confirmManifestId = book.bookId
+                                },
                             )
                         }
                     }
@@ -293,12 +332,12 @@ private fun EmptyBooks(signedIn: Boolean, onAddBook: () -> Unit, modifier: Modif
 }
 
 @Composable
-private fun BookCard(sourceLabel: String, book: BookSummary, onOpen: () -> Unit, onForget: () -> Unit, onRetry: () -> Unit, onRename: () -> Unit) {
+private fun BookCard(sourceLabel: String, book: BookSummary, onOpen: () -> Unit, onForget: () -> Unit, onRetry: () -> Unit, onRename: () -> Unit, onManageManifest: () -> Unit) {
     val chapterCount = russianPluralStringResource(R.plurals.chapter_count, book.chapters.size, book.chapters.size)
     val availability = stringResource(R.string.available_offline)
     val relink = stringResource(R.string.relink_yandex_disk)
     Card(
-        onClick = { if (book.recoveryError == null) onOpen() },
+        onClick = { if (book.recoveryError == null && book.chapters.isNotEmpty()) onOpen() },
         modifier = Modifier.fillMaxWidth().testTag("book-card-${book.bookId}"),
     ) {
         ListItem(
@@ -316,6 +355,18 @@ private fun BookCard(sourceLabel: String, book: BookSummary, onOpen: () -> Unit,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(sourceLabel, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    book.manifestAction?.let { action ->
+                        Text(if (action == ManifestAction.REMOVE_DUPLICATE) "Используется .spine. Старый .pocket-editor.json не используется."
+                            else "Устаревшее оглавление .pocket-editor.json",
+                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                        if (book.manifestManagedByEdda) {
+                            TextButton(onClick = onManageManifest, modifier = Modifier.testTag("manifest-action-${book.bookId}")) {
+                                Text(if (action == ManifestAction.REMOVE_DUPLICATE) "Убрать старое оглавление" else "Обновить до .spine")
+                            }
+                        } else {
+                            Text("Для изменения имени воспользуйтесь Limerick или Edda.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                 }
             },
             trailingContent = {

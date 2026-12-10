@@ -592,6 +592,26 @@ class YandexDiskGatewayTest {
     }
 
     @Test
+    fun `new spine publication uses create only under the selected filename`() = runBlocking {
+        val lock = lock()
+        enqueueLockDownload(lock)
+        enqueueEmptyFolder()
+        enqueueJson(uploadLink("/spine-create"))
+        server.enqueue(MockResponse.Builder().code(201).build())
+        enqueueStableFileObservation("disk:/Книга/.spine", "spine-r", "{}")
+
+        val revision = gateway.uploadNamedManifestConditionally(
+            "disk:/Книга", ".spine", "{}".encodeToByteArray(), null, lock,
+        ) { true }
+
+        assertEquals("spine-r", revision)
+        repeat(4) { server.takeRequest() }
+        val linkRequest = server.takeRequest()
+        assertEquals("false", linkRequest.url.queryParameter("overwrite"))
+        assertEquals("disk:/Книга/.spine", linkRequest.url.queryParameter("path"))
+    }
+
+    @Test
     fun `existing manifest conditional publication swaps through create only moves`() = runBlocking {
         val lock = lock()
         val manifestPath = "disk:/Книга/.pocket-editor.json"

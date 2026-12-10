@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import net.inkyquill.pocketeditor.book.requireUuid
 import net.inkyquill.pocketeditor.storage.BookPaths
 import net.inkyquill.pocketeditor.storage.StrictUtf8
 import net.inkyquill.pocketeditor.yandex.RemoteFile
@@ -32,13 +33,17 @@ class PreferencesBindingIdentityStore(private val preferences: SharedPreferences
 class BindingIdentityGateway(private val remote: BookGateway, private val identities: BindingIdentityStore) : BookGateway by remote {
     override suspend fun download(path: String): RemoteFile {
         val file = remote.download(path)
-        if (!path.endsWith("/" + BookPaths.MANIFEST_NAME)) return file
+        if (!BookPaths.isManifestName(path.substringAfterLast('/'))) return file
         return localize(file)
     }
     private fun localize(file: RemoteFile): RemoteFile {
         val root = file.path.substringBeforeLast('/')
-        val document = Json.parseToJsonElement(StrictUtf8.decode(file.bytes, "Book manifest")).jsonObject
-        val sourceId = document.getValue("book_id").jsonPrimitive.content
+        val sourceId = try {
+            Json.parseToJsonElement(StrictUtf8.decode(file.bytes, "Book manifest"))
+                .jsonObject.getValue("book_id").jsonPrimitive.content.also { requireUuid(it, "book_id") }
+        } catch (failure: IllegalArgumentException) {
+            throw YandexDiskError.InvalidRemote("Invalid remote book manifest", failure)
+        }
         val identity = synchronized(identities) {
             val existing = identities.get(root)
             if (existing != null && existing.sourceBookId != sourceId) {
@@ -52,16 +57,25 @@ class BindingIdentityGateway(private val remote: BookGateway, private val identi
         return file.withBookId(identity.cacheBookId)
     }
     override suspend fun uploadManifestConditionally(rootPath: String, bytes: ByteArray, expected: RemoteFile?, ownedLock: SyncLock, beforeTransaction: suspend () -> Boolean): String {
+        return uploadNamedManifestConditionally(rootPath, BookPaths.MANIFEST_NAME, bytes, expected, ownedLock, beforeTransaction)
+    }
+    override suspend fun uploadNamedManifestConditionally(rootPath: String, name: String, bytes: ByteArray, expected: RemoteFile?, ownedLock: SyncLock, beforeTransaction: suspend () -> Boolean): String {
+        require(BookPaths.isManifestName(name))
         val root = rootPath.trimEnd('/')
-        val local = RemoteFile("$root/${BookPaths.MANIFEST_NAME}", bytes, "")
+        val local = RemoteFile("$root/$name", bytes, "")
         val cacheId = Json.parseToJsonElement(StrictUtf8.decode(bytes, "Book manifest")).jsonObject.getValue("book_id").jsonPrimitive.content
         val identity = synchronized(identities) {
             identities.get(root) ?: BindingIdentity(cacheId, cacheId).also { identities.put(root, it) }
         }
         require(identity.cacheBookId == cacheId) { "Book binding identity changed" }
         return try {
-            remote.uploadManifestConditionally(root, local.withBookId(identity.sourceBookId).bytes,
-                expected?.withBookId(identity.sourceBookId), ownedLock, beforeTransaction)
+            val wireBytes = local.withBookId(identity.sourceBookId).bytes
+            val wireExpected = expected?.withBookId(identity.sourceBookId)
+            if (name == BookPaths.MANIFEST_NAME) {
+                remote.uploadManifestConditionally(root, wireBytes, wireExpected, ownedLock, beforeTransaction)
+            } else {
+                remote.uploadNamedManifestConditionally(root, name, wireBytes, wireExpected, ownedLock, beforeTransaction)
+            }
         } catch (changed: YandexDiskError.ConcurrentRemoteChange) {
             throw YandexDiskError.ConcurrentRemoteChange(changed.observed?.let(::localize))
         }

@@ -2,12 +2,18 @@
 
 These versioned [JSON Schema draft 2020-12](https://json-schema.org/draft/2020-12)
 documents are the machine-readable interchange contracts for files stored beside
-a book on Yandex Disk:
+a book in Open Edda or on Yandex Disk:
 
 - [`manifest-v1.schema.json`](manifest-v1.schema.json) validates
-  `.pocket-editor.json`.
+  the v1 JSON payload under either `.spine` or the legacy `.pocket-editor.json` name.
 - [`review-v1.schema.json`](review-v1.schema.json) validates
   `<chapter>.review.json`.
+
+New books use `.spine`. Pocket Editor reads v1 and v2 manifests, writes v2
+without chapter titles, and allows an empty `chapters` array. The filename is
+independent of `schema_version`. If both names are present, `.spine` wins
+even when it fails validation. Legacy-only books remain at the old name until
+an explicit upgrade.
 
 Each published schema has a stable, absolute `$id`. A `v1` schema is immutable;
 an incompatible document change requires a new schema file and `$id`. Objects

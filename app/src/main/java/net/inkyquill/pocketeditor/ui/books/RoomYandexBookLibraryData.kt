@@ -1,5 +1,7 @@
 package net.inkyquill.pocketeditor.ui.books
 
+import net.inkyquill.pocketeditor.source.selectRemoteManifest
+import net.inkyquill.pocketeditor.yandex.YandexDiskError
 import android.content.SharedPreferences
 import java.io.File
 import java.io.FileOutputStream
@@ -129,6 +131,12 @@ class RoomYandexBookLibraryData(
     private val installJournal = InstallRecoveryJournal(paths, books, DirectoryFsync(installDirectorySync))
     private var syncBasesRecovered = false
 
+    suspend fun recoverBeforeSync() = installCoordinator.withExclusive {
+        recoverRepairs()
+        startupRecovery?.recover()
+        Unit
+    }
+
     override suspend fun books(): List<BookSummary> {
         val roots = installCoordinator.withExclusive {
             recoverRepairs()
@@ -232,7 +240,7 @@ class RoomYandexBookLibraryData(
     override suspend fun browse(path: String): FolderListing {
         val entries = gateway.listFolder(path)
         val ordinaryMarkdown = entries.filter { it.type == "file" && it.name.isOrdinaryMarkdownFile() }
-        val manifestEntry = entries.singleOrNull { it.type == "file" && it.name == BookPaths.MANIFEST_NAME }
+        val manifestEntry = selectRemoteManifest(entries)
         val trackedMarkdown = manifestEntry?.let { entry ->
             try {
                 val manifest = BookManifest.decode(
@@ -268,33 +276,32 @@ class RoomYandexBookLibraryData(
         val root = books.getRoot(bookId) ?: throw BookLibraryUserError("Книга не зарегистрирована")
         val remoteRoot = root.remoteRootPath
             ?: throw BookLibraryUserError("У зарегистрированной книги нет удалённой папки")
-        val entries = gateway.listFolder(remoteRoot).filter { it.type == "file" }.associateBy { it.name }
-        val manifestEntry = entries[BookPaths.MANIFEST_NAME]
-            ?: throw BookLibraryUserError("Удалённый манифест недоступен")
+        val listing = gateway.listFolder(remoteRoot)
+        val manifestEntry = selectRemoteManifest(listing)
+            ?.takeIf { it.name == root.manifestName }
+            ?: throw BookLibraryUserError("Активное оглавление изменилось или недоступно")
+        val entries = listing.filter { it.type == "file" }.associateBy { it.name }
         val remoteManifestFile = gateway.download(manifestEntry.path)
         val remoteManifest = BookManifest.decode(StrictUtf8.decode(remoteManifestFile.bytes, "Book manifest"))
         if (remoteManifest.bookId != bookId) {
             throw BookLibraryUserError("Выбранная папка относится к другой книге")
         }
-        if (remoteManifest.chapters.isEmpty()) {
-            throw BookLibraryUserError("В удалённом манифесте нет глав")
-        }
         val pending = sync.observeOutbox().first().filter { it.bookId == bookId }.associateBy { it.path }
-        val manifestOutbox = pending[BookPaths.MANIFEST_NAME]
+        val manifestOutbox = pending[root.manifestName]
         val localManifest = if (manifestOutbox != null) runCatching { store.readManifest(bookId) }.getOrNull() else null
         val activeManifest = localManifest ?: remoteManifest
         val manifestConflict = if (manifestOutbox == null) {
             null
         } else if (localManifest == null || BookManifest.encode(localManifest).encodeToByteArray().sha256() != manifestOutbox.localSha256) {
-            SyncConflict.MissingBase(BookPaths.MANIFEST_NAME, "Pending manifest is missing or changed outside outbox")
+            SyncConflict.MissingBase(root.manifestName, "Pending manifest is missing or changed outside outbox")
         } else {
-            val base = baseStore.read(bookId, BookPaths.MANIFEST_NAME)
+            val base = baseStore.read(bookId, root.manifestName)
             when {
                 base == null || base.sha256 != manifestOutbox.baseSha256 ->
-                    SyncConflict.MissingBase(BookPaths.MANIFEST_NAME, "Exact manifest merge base is unavailable")
+                    SyncConflict.MissingBase(root.manifestName, "Exact manifest merge base is unavailable")
                 remoteManifestFile.bytes.sha256() == base.sha256 -> null
                 else -> SyncConflict.Manifest(
-                    BookPaths.MANIFEST_NAME,
+                    root.manifestName,
                     localManifest,
                     remoteManifest,
                     remoteManifestFile.bytes,
@@ -329,9 +336,9 @@ class RoomYandexBookLibraryData(
         val deferredConflicts = mutableListOf<SyncConflict>().apply { manifestConflict?.let(::add) }
         try {
             if (localManifest == null) {
-                stageStore.replaceDownloadedManifest(bookId, remoteManifestFile.bytes)
+                stageStore.replaceDownloadedManifest(bookId, remoteManifestFile.bytes, root.manifestName)
             } else {
-                stageStore.writeManifest(bookId, localManifest)
+                stageStore.replaceDownloadedManifest(bookId, BookManifest.encode(localManifest).encodeToByteArray(), root.manifestName)
             }
             remoteSources.forEach { (path, remote) -> stageStore.replaceDownloadedSource(bookId, path, remote.bytes) }
             remoteReviews.forEach { (path, pair) ->
@@ -381,7 +388,7 @@ class RoomYandexBookLibraryData(
             val canonicalMetadata = buildList {
                 add(
                     RepairMetadata(
-                        BookPaths.MANIFEST_NAME,
+                        root.manifestName,
                         remoteManifestFile,
                         confirmRemote = false,
                     ),
@@ -434,9 +441,9 @@ class RoomYandexBookLibraryData(
     override suspend fun relinkRegistered(bookId: String, path: String): BookSummary = installCoordinator.withExclusive {
         installJournal.recover()
         val root = books.getRoot(bookId) ?: throw BookLibraryUserError("Книга не зарегистрирована")
-        val manifestEntry = gateway.listFolder(path).singleOrNull {
-            it.type == "file" && it.name == BookPaths.MANIFEST_NAME
-        } ?: throw BookLibraryUserError("Существующий манифест книги больше недоступен")
+        val manifestEntry = selectRemoteManifest(gateway.listFolder(path))
+            ?.takeIf { it.name == root.manifestName }
+            ?: throw BookLibraryUserError("Активное оглавление изменилось или недоступно")
         val remoteManifest = BookManifest.decode(
             StrictUtf8.decode(gateway.download(manifestEntry.path).bytes, "Book manifest"),
         )
@@ -466,12 +473,122 @@ class RoomYandexBookLibraryData(
 
     override suspend fun opened(bookId: String) = Unit
 
+    /** Rebind a clean registered cache after a desktop-side rename, without creating a new book. */
+    suspend fun refreshManifestBinding(bookId: String) = installCoordinator.withExclusive {
+        reviewMutations.withBookExclusive(bookId) {
+            val root = books.getRoot(bookId) ?: return@withBookExclusive
+            val remoteRoot = root.remoteRootPath ?: return@withBookExclusive
+            val listing = gateway.listFolder(remoteRoot)
+            val selected = selectRemoteManifest(listing)
+            val duplicate = selected?.name == BookPaths.SPINE_NAME && listing.any {
+                it.name == BookPaths.MANIFEST_NAME && it.type == "file"
+            }
+            if (root.manifestName == BookPaths.MANIFEST_NAME && selected?.name == BookPaths.SPINE_NAME) {
+                val remote = gateway.download(selected.path)
+                val manifest = BookManifest.decode(StrictUtf8.decode(remote.bytes, "Book manifest"))
+                if (manifest.bookId != bookId) throw YandexDiskError.InvalidRemote("Manifest has a different book identity")
+                if (sync.getPendingPublicationPaths(bookId).isNotEmpty() ||
+                    sync.pendingDeletions(bookId).isNotEmpty() ||
+                    conflicts.conflict(bookId, BookPaths.MANIFEST_NAME) != null
+                ) return@withBookExclusive
+                rebindManifest(root, duplicate, sync.getOutbox(bookId, BookPaths.MANIFEST_NAME))
+            } else if (root.manifestName == BookPaths.SPINE_NAME && root.legacyManifestPresent != duplicate) {
+                books.upsertRoot(root.copy(legacyManifestPresent = duplicate))
+                contentChanges.bookChanged(bookId)
+            }
+        }
+    }
+
+    override suspend fun manageManifest(bookId: String, removeDuplicate: Boolean) {
+        installCoordinator.withExclusive {
+            reviewMutations.withBookExclusive(bookId) {
+                val root = books.getRoot(bookId) ?: throw BookLibraryUserError("Книга не зарегистрирована")
+                val remoteRoot = root.remoteRootPath ?: throw BookLibraryUserError("Сначала подключите книгу к Edda")
+                if (manifestBindingBlocked(bookId)) throw BookLibraryUserError("Сначала сохраните изменения и разрешите конфликты книги")
+                val listing = gateway.listFolder(remoteRoot)
+                val selected = selectRemoteManifest(listing)
+                    ?: throw BookLibraryUserError("Оглавление недоступно")
+                val expectedName = if (removeDuplicate) BookPaths.SPINE_NAME else BookPaths.MANIFEST_NAME
+                val legacy = listing.singleOrNull { it.name == BookPaths.MANIFEST_NAME && it.type == "file" }
+                    ?: throw BookLibraryUserError("Старое оглавление уже изменилось")
+                if (root.manifestName != expectedName || selected.name != expectedName) {
+                    throw BookLibraryUserError("Оглавление изменилось. Сначала синхронизируйте книгу")
+                }
+                val remote = gateway.download(selected.path)
+                val localBytes = paths.manifest(bookId, expectedName).readBytes()
+                if (!localBytes.contentEquals(remote.bytes)) {
+                    throw BookLibraryUserError("Оглавление изменилось. Сначала синхронизируйте книгу")
+                }
+                gateway.manageRemoteManifest(remoteRoot, remote.revision, legacy.revision, removeDuplicate)
+                if (removeDuplicate) {
+                    books.upsertRoot(root.copy(legacyManifestPresent = false))
+                    contentChanges.bookChanged(bookId)
+                } else {
+                    rebindManifest(root, legacyPresent = false)
+                }
+                // The remote change already committed. A later probe can also enqueue.
+                runCatching { scheduler.enqueue(bookId, remoteRoot, SyncTrigger.LOCAL_CHANGE) }
+            }
+        }
+    }
+
+    private suspend fun manifestBindingBlocked(bookId: String): Boolean =
+        sync.getOutbox(bookId).isNotEmpty() ||
+            sync.getPendingPublicationPaths(bookId).isNotEmpty() ||
+            sync.pendingDeletions(bookId).isNotEmpty() ||
+            conflicts.conflicts(bookId).first().isNotEmpty() ||
+            drafts.observeBookDrafts(bookId).first().isNotEmpty()
+
+    /** Leave the old base intact until Room and the cache swap have both committed. */
+    private suspend fun rebindManifest(root: BookRootEntity, legacyPresent: Boolean, pending: OutboxEntity? = null) {
+        val bookId = root.bookId
+        val oldName = BookPaths.MANIFEST_NAME
+        val newName = BookPaths.SPINE_NAME
+        val bytes = paths.manifest(bookId, oldName).readBytes()
+        val previousBase = baseStore.read(bookId, oldName)
+        val localHash = bytes.sha256()
+        val expectedLocalHash = pending?.localSha256 ?: previousBase?.sha256
+        if ((expectedLocalHash != null && expectedLocalHash != localHash) ||
+            (pending?.baseSha256 != null && pending.baseSha256 != previousBase?.sha256)
+        ) {
+            throw BookLibraryUserError("Локальное оглавление или его основа изменились. Проверьте конфликты книги")
+        }
+        val staged = stageRepair(bookId)
+        val stageStore = AtomicBookStore(BookPaths(requireNotNull(staged.parentFile)))
+        try {
+            check(!File(staged, newName).exists()) { "Staged cache already has a spine" }
+            stageStore.replaceDownloadedManifest(bookId, bytes, newName)
+            Files.delete(File(staged, oldName).toPath())
+            installDirectorySync(staged)
+            val migratedBase = previousBase?.let { baseStore.write(bookId, newName, it.bytes, it.remoteRevision) }
+            repairSwap(bookId, staged, emptyList()) {
+                books.upsertRoot(root.copy(manifestName = newName, legacyManifestPresent = legacyPresent))
+                sync.deleteMergeBase(bookId, oldName)
+                sync.deleteRemoteRevision(bookId, oldName)
+                if (pending != null) {
+                    sync.upsertOutbox(pending.copy(path = newName))
+                    sync.deleteOutbox(bookId, oldName)
+                }
+                if (migratedBase != null) {
+                    sync.upsertMergeBase(MergeBaseEntity(bookId, newName, migratedBase.sha256, migratedBase.remoteRevision))
+                }
+            }
+        } catch (failure: Exception) {
+            // A committed swap owns its recovery marker. Uncommitted staging is disposable.
+            staged.parentFile?.deleteRecursively()
+            throw failure
+        }
+        baseStore.delete(bookId, oldName)
+        contentChanges.changed(bookId, setOf(oldName, newName))
+        contentChanges.bookChanged(bookId)
+    }
+
     override suspend fun rename(bookId: String, title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty()) throw BookLibraryUserError("Введите название книги")
         reviewMutations.withBookExclusive(bookId) {
             val root = requireNotNull(books.getRoot(bookId))
-            if (conflicts.conflict(bookId, BookPaths.MANIFEST_NAME) != null) {
+            if (conflicts.conflict(bookId, paths.manifest(bookId).name) != null) {
                 throw BookLibraryUserError("Сначала разрешите конфликт книги")
             }
             val manifest = store.readManifest(bookId)
@@ -567,10 +684,10 @@ class RoomYandexBookLibraryData(
             val oldReviewPath = store.resolveReviewPath(bookId, old.path)
             val existingReview = store.readReview(bookId, oldReviewPath)
             val position = books.getReadingPosition(bookId)?.takeIf { it.chapterId == chapterId }
-            val manifestBase = checkNotNull(sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME)) {
+            val manifestBase = checkNotNull(sync.getMergeBase(bookId, paths.manifest(bookId).name)) {
                 "Exact manifest merge base is unavailable"
             }
-            val durableManifestBase = checkNotNull(baseStore.read(bookId, BookPaths.MANIFEST_NAME)) {
+            val durableManifestBase = checkNotNull(baseStore.read(bookId, paths.manifest(bookId).name)) {
                 "Exact manifest merge base is unavailable"
             }
             check(
@@ -611,7 +728,7 @@ class RoomYandexBookLibraryData(
                     sync.upsertOutbox(
                         OutboxEntity(
                             bookId,
-                            BookPaths.MANIFEST_NAME,
+                            paths.manifest(bookId).name,
                             manifestRevision.sha256,
                             manifestBase.sha256,
                             OutboxState.PENDING,
@@ -681,7 +798,7 @@ class RoomYandexBookLibraryData(
         contentChanges.changed(
             bookId,
             buildSet {
-                add(BookPaths.MANIFEST_NAME)
+                add(paths.manifest(bookId).name)
                 add(path)
                 reviewPath?.let(::add)
             },
@@ -722,7 +839,7 @@ class RoomYandexBookLibraryData(
             val root = requireNotNull(books.getRoot(bookId))
             val manifest = discovery.ignore(store.readManifest(bookId), path)
             val revision = store.writeManifest(bookId, manifest)
-            sync.upsertOutbox(OutboxEntity(bookId, BookPaths.MANIFEST_NAME, revision.sha256, sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME)?.sha256, OutboxState.PENDING))
+            sync.upsertOutbox(OutboxEntity(bookId, paths.manifest(bookId).name, revision.sha256, sync.getMergeBase(bookId, paths.manifest(bookId).name)?.sha256, OutboxState.PENDING))
             root.remoteRootPath?.let { scheduler.enqueue(bookId, it, SyncTrigger.LOCAL_CHANGE) }
         }
     }
@@ -786,7 +903,7 @@ class RoomYandexBookLibraryData(
             val root = books.getRoot(bookId)
                 ?: throw BookLibraryUserError("Книга не зарегистрирована")
             remoteRoot = root.remoteRootPath
-            if (conflicts.conflict(bookId, BookPaths.MANIFEST_NAME) != null) {
+            if (conflicts.conflict(bookId, paths.manifest(bookId).name) != null) {
                 throw BookLibraryUserError("Порядок не сохранён: сначала разрешите конфликт книги")
             }
             val current = store.readManifest(bookId)
@@ -830,7 +947,7 @@ class RoomYandexBookLibraryData(
                     sync.upsertOutbox(
                         OutboxEntity(
                             bookId = bookId,
-                            path = BookPaths.MANIFEST_NAME,
+                            path = paths.manifest(bookId).name,
                             localSha256 = revision.sha256,
                             baseSha256 = baseSha,
                             state = OutboxState.PENDING,
@@ -859,7 +976,7 @@ class RoomYandexBookLibraryData(
             }
             remoteRoot?.let { root -> runCatching { scheduler.enqueue(bookId, root, SyncTrigger.LOCAL_CHANGE) } }
         }
-        contentChanges.changed(bookId, BookPaths.MANIFEST_NAME)
+        contentChanges.changed(bookId, paths.manifest(bookId).name)
         contentChanges.bookChanged(bookId)
     }
 
@@ -872,7 +989,7 @@ class RoomYandexBookLibraryData(
             val remoteRoot = root.remoteRootPath
                 ?: throw BookLibraryUserError("У книги нет папки в хранилище")
             val manifestEntry = gateway.listFolder(remoteRoot)
-                .singleOrNull { it.type == "file" && it.name == BookPaths.MANIFEST_NAME }
+                .singleOrNull { it.type == "file" && it.name == paths.manifest(bookId).name }
                 ?: throw BookLibraryUserError("Манифест книги недоступен в хранилище")
             requireCurrent()
             val remote = gateway.download(manifestEntry.path)
@@ -883,7 +1000,7 @@ class RoomYandexBookLibraryData(
             if (remoteManifest != localManifest) {
                 requireCurrent()
                 val conflict = SyncConflict.Manifest(
-                    path = BookPaths.MANIFEST_NAME,
+                    path = paths.manifest(bookId).name,
                     local = localManifest,
                     remote = remoteManifest,
                     remoteBytes = remote.bytes,
@@ -899,9 +1016,9 @@ class RoomYandexBookLibraryData(
             }
             val localBytes = paths.manifest(bookId).readBytes()
             val localSha = localBytes.sha256()
-            val previousBase = baseStore.read(bookId, BookPaths.MANIFEST_NAME)
+            val previousBase = baseStore.read(bookId, paths.manifest(bookId).name)
             requireCurrent()
-            val durable = baseStore.write(bookId, BookPaths.MANIFEST_NAME, remote.bytes, remote.revision)
+            val durable = baseStore.write(bookId, paths.manifest(bookId).name, remote.bytes, remote.revision)
             if (durable.directorySyncStatus != DirectorySyncStatus.SYNCED) {
                 restoreReorderBase(bookId, previousBase)
                 throw BookLibraryUserError(
@@ -912,15 +1029,15 @@ class RoomYandexBookLibraryData(
                 requireCurrent()
                 transaction.run {
                     reorderBaseRefreshCheckpoint(ReorderBaseRefreshCheckpoint.BEFORE_METADATA_COMMIT)
-                    sync.upsertMergeBase(MergeBaseEntity(bookId, BookPaths.MANIFEST_NAME, durable.sha256, remote.revision))
-                    sync.upsertRemoteRevision(RemoteRevisionEntity(bookId, BookPaths.MANIFEST_NAME, remote.revision, durable.sha256))
+                    sync.upsertMergeBase(MergeBaseEntity(bookId, paths.manifest(bookId).name, durable.sha256, remote.revision))
+                    sync.upsertRemoteRevision(RemoteRevisionEntity(bookId, paths.manifest(bookId).name, remote.revision, durable.sha256))
                     if (localSha == durable.sha256) {
-                        sync.deleteOutbox(bookId, BookPaths.MANIFEST_NAME)
+                        sync.deleteOutbox(bookId, paths.manifest(bookId).name)
                     } else {
                         sync.upsertOutbox(
                             OutboxEntity(
                                 bookId,
-                                BookPaths.MANIFEST_NAME,
+                                paths.manifest(bookId).name,
                                 localSha,
                                 durable.sha256,
                                 OutboxState.PENDING,
@@ -932,17 +1049,17 @@ class RoomYandexBookLibraryData(
                 restoreReorderBase(bookId, previousBase)
                 throw failure
             }
-            conflicts.remove(bookId, BookPaths.MANIFEST_NAME)
+            conflicts.remove(bookId, paths.manifest(bookId).name)
         }
     }
 
     private fun restoreReorderBase(bookId: String, previousBase: net.inkyquill.pocketeditor.sync.SyncBase?) {
         val status = if (previousBase == null) {
-            baseStore.delete(bookId, BookPaths.MANIFEST_NAME)
+            baseStore.delete(bookId, paths.manifest(bookId).name)
         } else {
             baseStore.write(
                 bookId,
-                BookPaths.MANIFEST_NAME,
+                paths.manifest(bookId).name,
                 previousBase.bytes,
                 previousBase.remoteRevision,
             ).directorySyncStatus
@@ -957,20 +1074,20 @@ class RoomYandexBookLibraryData(
     private suspend fun verifiedManifestBaseSha(bookId: String, currentBytes: ByteArray): String? {
         return try {
             val currentSha = currentBytes.sha256()
-            val outbox = sync.getOutbox(bookId, BookPaths.MANIFEST_NAME)
+            val outbox = sync.getOutbox(bookId, paths.manifest(bookId).name)
             if (outbox != null) {
                 check(outbox.localSha256 == currentSha) { "Manifest outbox no longer matches local base" }
                 val baseSha = outbox.baseSha256
                 if (baseSha != null) {
                     verifyDurableManifestBase(bookId, baseSha)
                 } else {
-                    check(sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME) == null)
-                    check(baseStore.read(bookId, BookPaths.MANIFEST_NAME) == null)
-                    check(sync.getRemoteRevisions(bookId).none { it.path == BookPaths.MANIFEST_NAME })
+                    check(sync.getMergeBase(bookId, paths.manifest(bookId).name) == null)
+                    check(baseStore.read(bookId, paths.manifest(bookId).name) == null)
+                    check(sync.getRemoteRevisions(bookId).none { it.path == paths.manifest(bookId).name })
                 }
                 baseSha
             } else {
-                val mergeBase = requireNotNull(sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME))
+                val mergeBase = requireNotNull(sync.getMergeBase(bookId, paths.manifest(bookId).name))
                 check(currentSha == mergeBase.sha256) { "Local manifest no longer matches merge base" }
                 verifyDurableManifestBase(bookId, mergeBase.sha256)
                 mergeBase.sha256
@@ -982,14 +1099,14 @@ class RoomYandexBookLibraryData(
     }
 
     private suspend fun verifyDurableManifestBase(bookId: String, expectedSha: String) {
-        val mergeBase = requireNotNull(sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME))
-        val durableBase = requireNotNull(baseStore.read(bookId, BookPaths.MANIFEST_NAME))
+        val mergeBase = requireNotNull(sync.getMergeBase(bookId, paths.manifest(bookId).name))
+        val durableBase = requireNotNull(baseStore.read(bookId, paths.manifest(bookId).name))
         check(
             mergeBase.sha256 == expectedSha &&
                 durableBase.sha256 == mergeBase.sha256 &&
                 durableBase.remoteRevision == mergeBase.remoteRevision,
         ) { "Exact manifest merge base is unavailable" }
-        val observed = sync.getRemoteRevisions(bookId).filter { it.path == BookPaths.MANIFEST_NAME }
+        val observed = sync.getRemoteRevisions(bookId).filter { it.path == paths.manifest(bookId).name }
         check(observed.size == 1) { "Observed remote manifest revision is unavailable" }
         observed.single().let { remote ->
             check(remote.sha256 == mergeBase.sha256 && remote.remoteRevision == mergeBase.remoteRevision) {
@@ -1041,7 +1158,7 @@ class RoomYandexBookLibraryData(
     }
 
     private fun String.isManifestRecoveryArtifact(): Boolean =
-        isManifestRecoveryArtifactName(this)
+        isManifestRecoveryArtifactName(replaceFirst(".pocket-editor.spine.", ".pocket-editor.manifest."))
     private fun childPath(root: String, name: String) = "${root.trimEnd('/')}/$name"
 
     private suspend fun downloadOrdinaryMarkdown(remoteRoot: String): List<DiscoveryFile> = gateway.listFolder(remoteRoot)
@@ -1103,9 +1220,9 @@ class RoomYandexBookLibraryData(
                 sync.upsertOutbox(
                     OutboxEntity(
                         bookId,
-                        BookPaths.MANIFEST_NAME,
+                        paths.manifest(bookId).name,
                         revision.sha256,
-                        sync.getMergeBase(bookId, BookPaths.MANIFEST_NAME)?.sha256,
+                        sync.getMergeBase(bookId, paths.manifest(bookId).name)?.sha256,
                         OutboxState.PENDING,
                     ),
                 )
@@ -1126,7 +1243,7 @@ class RoomYandexBookLibraryData(
                 progressiveLoads.getJob(bookId)?.phase != net.inkyquill.pocketeditor.load.ProgressiveLoadPhase.COMPLETE
             if (partial) progressiveLoadScheduler?.continueLoad(bookId)
             root.remoteRootPath?.let { scheduler.enqueue(bookId, it, SyncTrigger.LOCAL_CHANGE) }
-            contentChanges.changed(bookId, BookPaths.MANIFEST_NAME)
+            contentChanges.changed(bookId, paths.manifest(bookId).name)
             contentChanges.bookChanged(bookId)
         } catch (failure: Throwable) {
             if (stageRoot.exists()) stageRoot.deleteRecursively()
@@ -1424,10 +1541,10 @@ class RoomYandexBookLibraryData(
 
     private fun repairArtifactBookIds(artifact: File): Set<String> = buildSet {
         val candidates = buildList {
-            add(File(artifact, BookPaths.MANIFEST_NAME))
+            add(BookPaths.manifestIn(artifact))
             artifact.listFiles().orEmpty()
                 .filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
-                .forEach { child -> add(File(child, BookPaths.MANIFEST_NAME)) }
+                .forEach { child -> add(BookPaths.manifestIn(child)) }
         }
         candidates.filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }.forEach { manifest ->
             runCatching {
@@ -1472,6 +1589,12 @@ class RoomYandexBookLibraryData(
                 )
             },
             needsRelink = remoteRootPath == null,
+            manifestAction = when {
+                manifestName == BookPaths.MANIFEST_NAME -> ManifestAction.UPGRADE
+                legacyManifestPresent -> ManifestAction.REMOVE_DUPLICATE
+                else -> null
+            },
+            manifestManagedByEdda = remoteRootPath?.startsWith("edda://") == true,
         )
     }
 

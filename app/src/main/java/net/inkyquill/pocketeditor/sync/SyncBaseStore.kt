@@ -1,5 +1,6 @@
 package net.inkyquill.pocketeditor.sync
 
+import net.inkyquill.pocketeditor.storage.BookPaths
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -98,7 +99,7 @@ class AtomicSyncBaseStore internal constructor(
     private fun target(bookId: String, path: String): File {
         val directory = bookDirectory(bookId)
         require(
-            path == MANIFEST_PATH ||
+            BookPaths.isManifestName(path) ||
                 (path.endsWith(REVIEW_SUFFIX) && path.length > REVIEW_SUFFIX.length && '/' !in path && '\\' !in path),
         ) { "Sync bases accept only canonical Pocket Editor metadata paths" }
         return File(directory, "$path.base")
@@ -117,7 +118,6 @@ class AtomicSyncBaseStore internal constructor(
         .joinToString("") { "%02x".format(it) }
 
     private companion object {
-        const val MANIFEST_PATH = ".pocket-editor.json"
         const val REVIEW_SUFFIX = ".review.json"
     }
 }

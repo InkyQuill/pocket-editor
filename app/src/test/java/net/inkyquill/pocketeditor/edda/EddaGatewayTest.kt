@@ -112,6 +112,39 @@ class EddaGatewayTest {
         assertTrue(desktop in entries)
         assertFalse(lockEntry in entries)
     }
+    @Test fun `manifest upgrade preserves file ID bytes and uses one version CAS`() = runBlocking {
+        val legacy = entry("book-01/.pocket-editor.json", byteArrayOf(1, 2, 3))
+        val before = initial.copy(entries = initial.entries + legacy)
+        val spine = legacy.copy(path = "book-01/.spine")
+        respond(before)
+        respond(before.copy(id = "v2", entries = initial.entries + spine))
+
+        gateway.manageRemoteManifest(root.root, legacy.sha256, legacy.sha256, removeDuplicate = false)
+
+        assertEquals("GET", server.takeRequest().method)
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        val body = Json.parseToJsonElement(request.body!!.utf8()).jsonObject
+        assertEquals(before.id, body.getValue("expectedVersion").jsonPrimitive.content)
+        assertDoesNotThrow { UUID.fromString(body.getValue("operationId").jsonPrimitive.content) }
+        assertEquals(
+            (initial.entries + spine).map { Json.encodeToJsonElement(it) },
+            body.getValue("entries").jsonArray,
+        )
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun `removal refuses a legacy duplicate changed since the caller observed it`() = runBlocking {
+        val legacy = entry("book-01/.pocket-editor.json", byteArrayOf(4))
+        val spine = entry("book-01/.spine", byteArrayOf(1))
+        respond(initial.copy(entries = initial.entries + legacy + spine))
+
+        assertThrows(YandexDiskError.PublicationPreconditionFailed::class.java) {
+            runBlocking { gateway.manageRemoteManifest(root.root, spine.sha256, "stale", removeDuplicate = true) }
+        }
+        assertEquals(1, server.requestCount)
+    }
+
     @Test fun `source validation failure prevents manifest publication`() = runBlocking {
         acquire()
         assertThrows(YandexDiskError.PublicationPreconditionFailed::class.java) {

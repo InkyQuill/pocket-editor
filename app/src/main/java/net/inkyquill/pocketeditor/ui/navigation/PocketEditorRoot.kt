@@ -178,6 +178,8 @@ fun PocketEditorRoot() {
                 onSignIn = { choosingSource = true },
                 onAddBook = { choosingSource = true },
                 onRenameBook = controller::renameBook,
+                onManageManifest = controller::manageManifest,
+                manifestError = library.error,
                 renameError = library.error,
                 onOpenBook = { scope.launch { controller.switchBook(it) } },
                 onRequestForget = controller::requestForget,

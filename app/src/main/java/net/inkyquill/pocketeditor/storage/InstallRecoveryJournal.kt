@@ -93,7 +93,7 @@ internal class InstallRecoveryJournal(
         val finalBook = paths.bookDirectory(entry.bookId)
         val registered = books.getRoot(entry.bookId) != null
         val finalMatches = runCatching {
-            val bytes = File(finalBook, BookPaths.MANIFEST_NAME).readBytes()
+            val bytes = BookPaths.manifestIn(finalBook).readBytes()
             BookManifest.decode(StrictUtf8.decode(bytes, "Book manifest")).bookId == entry.bookId
         }.getOrDefault(false)
         if (registered && finalMatches) {

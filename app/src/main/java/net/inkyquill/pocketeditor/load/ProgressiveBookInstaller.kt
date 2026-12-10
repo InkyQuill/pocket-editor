@@ -63,7 +63,7 @@ class ProgressiveBookInstaller(
                     books.deleteReadingPosition(bookId)
                     books.deleteRoot(bookId)
                 }
-                baseStore.delete(bookId, BookPaths.MANIFEST_NAME)
+                baseStore.delete(bookId, paths.manifest(bookId).name)
                 paths.bookDirectory(bookId).deleteRecursively()
             }
         }
@@ -85,11 +85,11 @@ class ProgressiveBookInstaller(
             val stageStore = AtomicBookStore(stagePaths)
             try {
                 if (seed.rawBinder) {
-                    stageStore.writeManifest(bookId, seed.manifest)
+                    stageStore.replaceDownloadedManifest(bookId, BookManifest.encode(seed.manifest).encodeToByteArray(), seed.manifestName)
                 } else {
                     val remote = requireNotNull(seed.remoteManifest)
                     require(BookManifest.decode(StrictUtf8.decode(remote.bytes, "Book manifest")) == seed.manifest)
-                    stageStore.replaceDownloadedManifest(bookId, remote.bytes)
+                    stageStore.replaceDownloadedManifest(bookId, remote.bytes, seed.manifestName)
                 }
                 cachedSources.forEach { (path, bytes) -> stageStore.replaceDownloadedSource(bookId, path, bytes) }
             } catch (failure: Throwable) {
@@ -113,14 +113,14 @@ class ProgressiveBookInstaller(
 
                 val remoteManifest = seed.remoteManifest
                 if (!seed.rawBinder && remoteManifest != null) {
-                    baseStore.write(bookId, BookPaths.MANIFEST_NAME, remoteManifest.bytes, remoteManifest.revision)
+                    baseStore.write(bookId, seed.manifestName, remoteManifest.bytes, remoteManifest.revision)
                     manifestBaseWritten = true
                 }
                 checkpoint(LibraryInstallCheckpoint.METADATA)
                 val now = currentTimeMillis()
                 val cachedCount = cachedSources.size
                 transaction.run {
-                    books.upsertRoot(BookRootEntity(bookId, seed.remoteRootPath, finalBook.absolutePath, now))
+                    books.upsertRoot(BookRootEntity(bookId, seed.remoteRootPath, finalBook.absolutePath, now, seed.manifestName, seed.legacyManifestPresent))
                     loads.insertJob(
                         ProgressiveLoadJobEntity(
                             bookId,
@@ -158,16 +158,16 @@ class ProgressiveBookInstaller(
                     if (seed.rawBinder) {
                         val localBytes = BookManifest.encode(seed.manifest).encodeToByteArray()
                         sync.upsertOutbox(
-                            OutboxEntity(bookId, BookPaths.MANIFEST_NAME, localBytes.sha256(), null, OutboxState.PENDING),
+                            OutboxEntity(bookId, seed.manifestName, localBytes.sha256(), null, OutboxState.PENDING),
                         )
                     } else {
                         requireNotNull(remoteManifest)
                         val hash = remoteManifest.bytes.sha256()
                         sync.upsertRemoteRevision(
-                            RemoteRevisionEntity(bookId, BookPaths.MANIFEST_NAME, remoteManifest.revision, hash),
+                            RemoteRevisionEntity(bookId, seed.manifestName, remoteManifest.revision, hash),
                         )
                         sync.upsertMergeBase(
-                            MergeBaseEntity(bookId, BookPaths.MANIFEST_NAME, hash, remoteManifest.revision),
+                            MergeBaseEntity(bookId, seed.manifestName, hash, remoteManifest.revision),
                         )
                     }
                     seed.manifest.chapters.forEach { chapter ->
@@ -194,7 +194,7 @@ class ProgressiveBookInstaller(
                     journal.removeTree(finalBook)
                     journal.removeTree(stageRoot)
                     journal.delete(bookId)
-                    if (manifestBaseWritten) baseStore.delete(bookId, BookPaths.MANIFEST_NAME)
+                    if (manifestBaseWritten) baseStore.delete(bookId, seed.manifestName)
                 }
                 throw failure
             }
@@ -203,6 +203,7 @@ class ProgressiveBookInstaller(
 }
 
 internal fun validateProgressiveSeed(seed: ProgressiveBookSeed) {
+    require(BookPaths.isManifestName(seed.manifestName))
     val orderedRows = seed.files.sortedBy { it.spineIndex }
     require(orderedRows.size == seed.manifest.chapters.size) { "Seed rows must match every manifest chapter" }
     require(orderedRows.map { it.spineIndex } == orderedRows.indices.toList()) { "Seed spine indices must be unique and contiguous" }

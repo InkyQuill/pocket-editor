@@ -47,6 +47,7 @@ import net.inkyquill.pocketeditor.load.ProgressiveLoadFileState
 import net.inkyquill.pocketeditor.yandex.SyncLock
 import net.inkyquill.pocketeditor.yandex.YandexDiskError
 import net.inkyquill.pocketeditor.source.BookGateway
+import net.inkyquill.pocketeditor.source.selectRemoteManifest
 
 internal sealed interface SyncFailureClass {
     data object Retryable : SyncFailureClass
@@ -153,6 +154,7 @@ class SyncEngine internal constructor(
     private val sourceIndexUpdater: SourceIndexUpdater = SourceIndexUpdater { _, _ -> },
     private val eligibility: SyncEligibility = SyncEligibility { true },
     private val progressiveSpine: ProgressiveSpineReconciler = ProgressiveSpineReconciler { _, _ -> },
+    private val refreshManifestBinding: suspend (String) -> Unit = {},
 ) {
     private val statuses = MutableStateFlow<Map<String, SyncStatus>>(emptyMap())
 
@@ -244,8 +246,8 @@ class SyncEngine internal constructor(
         bookId: String,
         expectedConflictIdentity: String,
         choice: ConflictChoice,
-    ) = reviewMutations.withReview(bookId, MANIFEST_PATH) {
-        val conflict = conflicts.conflict(bookId, MANIFEST_PATH) as? SyncConflict.Manifest
+    ) = reviewMutations.withReview(bookId, bookStore.manifestName(bookId)) {
+        val conflict = conflicts.conflict(bookId, bookStore.manifestName(bookId)) as? SyncConflict.Manifest
             ?: throw IllegalArgumentException("Manifest conflict was not found")
         check(conflict.identity == expectedConflictIdentity) { "Manifest conflict was replaced" }
         resolveManifestConflictLocked(bookId, conflict, choice)
@@ -265,18 +267,18 @@ class SyncEngine internal constructor(
         require(!pendingReviewWouldBeOrphaned(bookStore.readManifest(bookId), resolved, pendingPaths)) {
             "Manifest resolution would orphan a pending review or deletion"
         }
-        val remoteBase = writeDurableBase(bookId, MANIFEST_PATH, conflict.remoteBytes, conflict.remoteRevision)
-        metadata.recordBase(MergeBaseEntity(bookId, MANIFEST_PATH, remoteBase.sha256, conflict.remoteRevision))
-        metadata.recordRemote(RemoteRevisionEntity(bookId, MANIFEST_PATH, conflict.remoteRevision, remoteBase.sha256))
+        val remoteBase = writeDurableBase(bookId, bookStore.manifestName(bookId), conflict.remoteBytes, conflict.remoteRevision)
+        metadata.recordBase(MergeBaseEntity(bookId, bookStore.manifestName(bookId), remoteBase.sha256, conflict.remoteRevision))
+        metadata.recordRemote(RemoteRevisionEntity(bookId, bookStore.manifestName(bookId), conflict.remoteRevision, remoteBase.sha256))
         val local = writeManifest(bookId, resolved)
         rebuildSourceIndex(bookId, resolved)
         if (choice == ConflictChoice.KEEP_YANDEX || local.sha256 == remoteBase.sha256) {
-            metadata.removeOutbox(bookId, MANIFEST_PATH)
+            metadata.removeOutbox(bookId, bookStore.manifestName(bookId))
         } else {
             metadata.recordOutbox(
                 OutboxEntity(
                     bookId,
-                    MANIFEST_PATH,
+                    bookStore.manifestName(bookId),
                     local.sha256,
                     remoteBase.sha256,
                     net.inkyquill.pocketeditor.database.OutboxState.PENDING,
@@ -284,7 +286,7 @@ class SyncEngine internal constructor(
             )
         }
         check(conflicts.removeIfCurrent(bookId, conflict)) { "Manifest conflict was replaced during resolution" }
-        contentChanges.changed(bookId, MANIFEST_PATH)
+        contentChanges.changed(bookId, bookStore.manifestName(bookId))
         contentChanges.bookChanged(bookId)
         refreshStatusAfterConflictResolution(bookId)
     }
@@ -303,6 +305,7 @@ class SyncEngine internal constructor(
         var primaryFailure: Throwable? = null
         val publication = SyncPublication()
         try {
+            refreshManifestBinding(bookId)
             metadata.pendingPublicationPaths(bookId).forEach(publication::recover)
             if (breakObservedLock != null) {
                 gateway.breakObservedLock(remoteRootPath, breakObservedLock)
@@ -315,7 +318,9 @@ class SyncEngine internal constructor(
             } catch (error: YandexDiskError.NotFound) {
                 throw YandexDiskError.InvalidRemote("Configured remote root is missing", error)
             }
-            gateway.recoverManifestPublication(remoteRootPath, ownedLock)
+            val manifestName = bookStore.manifestName(bookId)
+            if (manifestName == BookPaths.MANIFEST_NAME) gateway.recoverManifestPublication(remoteRootPath, ownedLock)
+            else gateway.recoverNamedManifestPublication(remoteRootPath, manifestName, ownedLock)
             result = reviewMutations.withBookShared(bookId) {
                 synchronizeUnderLock(bookId, remoteRootPath, ownedLock, publication, this)
             }
@@ -433,44 +438,47 @@ class SyncEngine internal constructor(
         publication: SyncPublication,
         mutations: ReviewMutationCoordinator.BookMutationScope,
     ): SyncStatus {
-        val entries = try {
+        val listing = try {
             gateway.listFolder(rootPath)
         } catch (error: YandexDiskError.NotFound) {
             throw YandexDiskError.InvalidRemote("Configured remote root is missing", error)
         }
-            .filter { it.type == "file" }
-            .associateBy { it.name }
+        val activeRemote = selectRemoteManifest(listing)
+        if (activeRemote != null && activeRemote.name != bookStore.manifestName(bookId)) {
+            return SyncStatus.ActionRequired("Имя оглавления изменилось. Нужна проверка привязки книги.", issue = SyncIssue.CONFLICT)
+        }
+        val entries = listing.filter { it.type == "file" }.associateBy { it.name }
         val pending = metadata.outbox(bookId).associateBy(OutboxEntity::path).toMutableMap()
         val confirmed = metadata.confirmedRevisions(bookId).associateBy(RemoteRevisionEntity::path)
         val pendingPublications = metadata.pendingPublicationPaths(bookId).toSet()
         val deferredReviewPaths = pendingDeletions.pendingForBook(bookId).mapTo(mutableSetOf()) { it.reviewPath }
 
         val localManifest = bookStore.readManifest(bookId)
-        if (conflicts.conflict(bookId, MANIFEST_PATH) != null) {
+        if (conflicts.conflict(bookId, bookStore.manifestName(bookId)) != null) {
             return SyncStatus.ActionRequired("Разрешите конфликты синхронизации", issue = SyncIssue.CONFLICT)
         }
         val localManifestSha = sha256(BookManifest.encode(localManifest).encodeToByteArray())
-        val manifestEntry = entries[MANIFEST_PATH]
-        var manifestOutbox = pending[MANIFEST_PATH]
-        if (manifestOutbox == null && MANIFEST_PATH in pendingPublications) {
-            val metadataBase = metadata.mergeBase(bookId, MANIFEST_PATH)
-            val durableBase = baseStore.read(bookId, MANIFEST_PATH)
+        val manifestEntry = entries[bookStore.manifestName(bookId)]
+        var manifestOutbox = pending[bookStore.manifestName(bookId)]
+        if (manifestOutbox == null && bookStore.manifestName(bookId) in pendingPublications) {
+            val metadataBase = metadata.mergeBase(bookId, bookStore.manifestName(bookId))
+            val durableBase = baseStore.read(bookId, bookStore.manifestName(bookId))
             val confirmedDurableBase = durableBase?.takeIf { durableBaseMatchesMetadata(metadataBase, it) }
             if (confirmedDurableBase != null) {
                 if (localManifestSha != confirmedDurableBase.sha256) {
                     manifestOutbox = OutboxEntity(
                         bookId,
-                        MANIFEST_PATH,
+                        bookStore.manifestName(bookId),
                         localManifestSha,
                         confirmedDurableBase.sha256,
                         net.inkyquill.pocketeditor.database.OutboxState.PENDING,
                     ).also {
                         metadata.recordOutbox(it)
-                        pending[MANIFEST_PATH] = it
+                        pending[bookStore.manifestName(bookId)] = it
                     }
                 }
-            } else if (confirmed[MANIFEST_PATH]?.sha256 != localManifestSha) {
-                missingBase(bookId, MANIFEST_PATH, "Interrupted manifest publication has no exact merge base")
+            } else if (confirmed[bookStore.manifestName(bookId)]?.sha256 != localManifestSha) {
+                missingBase(bookId, bookStore.manifestName(bookId), "Interrupted manifest publication has no exact merge base")
                 return SyncStatus.ActionRequired("Разрешите конфликты синхронизации", issue = SyncIssue.CONFLICT)
             }
         }
@@ -481,7 +489,7 @@ class SyncEngine internal constructor(
         }
         val shouldDownloadManifest = manifestEntry != null && (
             manifestOutbox != null || preliminaryUnlistedMarkdown ||
-                confirmed[MANIFEST_PATH]?.remoteRevision != manifestEntry.revision
+                confirmed[bookStore.manifestName(bookId)]?.remoteRevision != manifestEntry.revision
         )
         // Download and validate changed metadata before replacing any last-valid cache file.
         val remoteManifestFile = manifestEntry?.takeIf { shouldDownloadManifest }?.let { gateway.download(it.path) }
@@ -511,7 +519,7 @@ class SyncEngine internal constructor(
                     conflicts.replace(
                         bookId,
                         SyncConflict.MissingBase(
-                            MANIFEST_PATH,
+                            bookStore.manifestName(bookId),
                             "Remote manifest was deleted while a based local mutation was pending",
                         ),
                     )
@@ -545,7 +553,7 @@ class SyncEngine internal constructor(
             conflicts.replace(
                 bookId,
                 SyncConflict.Manifest(
-                    MANIFEST_PATH,
+                    bookStore.manifestName(bookId),
                     localManifest,
                     remoteManifest,
                     remoteManifestFile.bytes,
@@ -629,7 +637,7 @@ class SyncEngine internal constructor(
                 remoteManifestFile,
                 remoteManifest,
                 localManifest,
-                pending[MANIFEST_PATH],
+                pending[bookStore.manifestName(bookId)],
                 rootPath,
                 lock,
                 publication,
@@ -637,11 +645,11 @@ class SyncEngine internal constructor(
                 remoteSpine,
                 localSpine,
             ) || blocked
-        } else if (pending[MANIFEST_PATH] != null) {
+        } else if (pending[bookStore.manifestName(bookId)] != null) {
             blocked = uploadNewManifest(
                 bookId,
                 localManifest,
-                pending.getValue(MANIFEST_PATH),
+                pending.getValue(bookStore.manifestName(bookId)),
                 rootPath,
                 lock,
             ) || blocked
@@ -780,7 +788,7 @@ class SyncEngine internal constructor(
         if (outbox.baseSha256 == null) {
             return local.takeIf { remoteSha == outbox.localSha256 }
         }
-        val base = trustedBase(bookId, MANIFEST_PATH, outbox) ?: return null
+        val base = trustedBase(bookId, bookStore.manifestName(bookId), outbox) ?: return null
         return when {
             remoteSha == base.sha256 -> local
             outbox.localSha256 == base.sha256 -> remote
@@ -815,35 +823,35 @@ class SyncEngine internal constructor(
         val baseSha = when {
             remoteFile == null -> {
                 if (outbox?.baseSha256 != null) {
-                    missingBase(bookId, MANIFEST_PATH, "Remote manifest is missing for a based local mutation")
+                    missingBase(bookId, bookStore.manifestName(bookId), "Remote manifest is missing for a based local mutation")
                     return AdoptionPublicationResult.Blocked
                 }
                 null
             }
             outbox == null -> {
-                confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
+                confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
                 sha256(remoteFile.bytes)
             }
             else -> {
                 val remoteSha = sha256(remoteFile.bytes)
                 if (outbox.baseSha256 == null) {
                     if (remoteSha != outbox.localSha256) {
-                        missingBase(bookId, MANIFEST_PATH, "New remote manifest does not match the pending publication")
+                        missingBase(bookId, bookStore.manifestName(bookId), "New remote manifest does not match the pending publication")
                         return AdoptionPublicationResult.Blocked
                     }
-                    confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
+                    confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
                     remoteSha
                 } else {
-                    val trusted = trustedBase(bookId, MANIFEST_PATH, outbox)
+                    val trusted = trustedBase(bookId, bookStore.manifestName(bookId), outbox)
                         ?: run {
-                            missingBase(bookId, MANIFEST_PATH, "Exact manifest merge base is unavailable")
+                            missingBase(bookId, bookStore.manifestName(bookId), "Exact manifest merge base is unavailable")
                             return AdoptionPublicationResult.Blocked
                         }
                     if (
                         remoteSha != trusted.sha256 &&
                         (outbox.localSha256 == trusted.sha256 || remoteSha == outbox.localSha256)
                     ) {
-                        confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
+                        confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
                         remoteSha
                     } else {
                         trusted.sha256
@@ -852,12 +860,12 @@ class SyncEngine internal constructor(
             }
         }
         progressiveSpine.replace(bookId, buildProgressiveSpine(bookId, adopted, entries, downloadedSources))
-        publication.stage(bookId, MANIFEST_PATH, metadata)
+        publication.stage(bookId, bookStore.manifestName(bookId), metadata)
         val local = bookStore.writeManifest(bookId, adopted)
         metadata.recordOutbox(
             OutboxEntity(
                 bookId = bookId,
-                path = MANIFEST_PATH,
+                path = bookStore.manifestName(bookId),
                 localSha256 = local.sha256,
                 baseSha256 = baseSha,
                 state = net.inkyquill.pocketeditor.database.OutboxState.PENDING,
@@ -866,7 +874,7 @@ class SyncEngine internal constructor(
         return try {
             if (uploadConfirmed(
                 bookId,
-                MANIFEST_PATH,
+                bookStore.manifestName(bookId),
                 BookManifest.encode(adopted).encodeToByteArray(),
                 rootPath,
                 lock,
@@ -912,7 +920,7 @@ class SyncEngine internal constructor(
         mutations: ReviewMutationCoordinator.BookMutationScope,
         remoteSpine: List<ProgressiveLoadFileEntity>?,
         localSpine: List<ProgressiveLoadFileEntity>?,
-    ): Boolean = mutations.withReview(MANIFEST_PATH) {
+    ): Boolean = mutations.withReview(bookStore.manifestName(bookId)) {
         processManifestLocked(bookId, remoteFile, remote, local, outbox, rootPath, lock, publication, remoteSpine, localSpine)
     }
 
@@ -937,7 +945,7 @@ class SyncEngine internal constructor(
             conflicts.replace(
                 bookId,
                 SyncConflict.Manifest(
-                    MANIFEST_PATH, local, remote, remoteFile.bytes, remoteFile.revision,
+                    bookStore.manifestName(bookId), local, remote, remoteFile.bytes, remoteFile.revision,
                     allowedChoices = setOf(ConflictChoice.KEEP_MINE),
                 ),
             )
@@ -946,43 +954,43 @@ class SyncEngine internal constructor(
         if (outbox == null) {
             bookStore.replaceDownloadedManifest(bookId, remoteFile.bytes)
             progressiveSpine.replace(bookId, requireNotNull(remoteSpine))
-            publication.stage(bookId, MANIFEST_PATH, metadata)
-            confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
-            conflicts.remove(bookId, MANIFEST_PATH)
+            publication.stage(bookId, bookStore.manifestName(bookId), metadata)
+            confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
+            conflicts.remove(bookId, bookStore.manifestName(bookId))
             return false
         }
         val localBytes = BookManifest.encode(local).encodeToByteArray()
-        if (sha256(localBytes) != outbox.localSha256) return missingBase(bookId, MANIFEST_PATH, "Local manifest changed outside outbox")
+        if (sha256(localBytes) != outbox.localSha256) return missingBase(bookId, bookStore.manifestName(bookId), "Local manifest changed outside outbox")
         val remoteHash = sha256(remoteFile.bytes)
         if (outbox.baseSha256 == null) {
             return if (remoteHash == outbox.localSha256) {
                 progressiveSpine.replace(bookId, requireNotNull(remoteSpine))
-                confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
-                metadata.removeOutbox(bookId, MANIFEST_PATH)
-                conflicts.remove(bookId, MANIFEST_PATH)
+                confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
+                metadata.removeOutbox(bookId, bookStore.manifestName(bookId))
+                conflicts.remove(bookId, bookStore.manifestName(bookId))
                 false
             } else {
-                missingBase(bookId, MANIFEST_PATH, "New remote manifest does not match the pending publication")
+                missingBase(bookId, bookStore.manifestName(bookId), "New remote manifest does not match the pending publication")
             }
         }
-        val base = trustedBase(bookId, MANIFEST_PATH, outbox) ?: return missingBase(
+        val base = trustedBase(bookId, bookStore.manifestName(bookId), outbox) ?: return missingBase(
             bookId,
-            MANIFEST_PATH,
+            bookStore.manifestName(bookId),
             "Exact manifest merge base is unavailable",
         )
         return when {
             remoteHash == outbox.localSha256 -> {
                 progressiveSpine.replace(bookId, requireNotNull(remoteSpine))
-                confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
-                metadata.removeOutbox(bookId, MANIFEST_PATH)
-                conflicts.remove(bookId, MANIFEST_PATH)
+                confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
+                metadata.removeOutbox(bookId, bookStore.manifestName(bookId))
+                conflicts.remove(bookId, bookStore.manifestName(bookId))
                 false
             }
             remoteHash == base.sha256 -> {
                 progressiveSpine.replace(bookId, requireNotNull(localSpine))
                 uploadConfirmed(
                     bookId,
-                    MANIFEST_PATH,
+                    bookStore.manifestName(bookId),
                     localBytes,
                     rootPath,
                     lock,
@@ -993,16 +1001,16 @@ class SyncEngine internal constructor(
             outbox.localSha256 == base.sha256 -> {
                 bookStore.replaceDownloadedManifest(bookId, remoteFile.bytes)
                 progressiveSpine.replace(bookId, requireNotNull(remoteSpine))
-                publication.stage(bookId, MANIFEST_PATH, metadata)
-                confirmRemote(bookId, MANIFEST_PATH, remoteFile.bytes, remoteFile.revision)
-                metadata.removeOutbox(bookId, MANIFEST_PATH)
+                publication.stage(bookId, bookStore.manifestName(bookId), metadata)
+                confirmRemote(bookId, bookStore.manifestName(bookId), remoteFile.bytes, remoteFile.revision)
+                metadata.removeOutbox(bookId, bookStore.manifestName(bookId))
                 false
             }
             else -> {
                 conflicts.replace(
                     bookId,
                     SyncConflict.Manifest(
-                        MANIFEST_PATH,
+                        bookStore.manifestName(bookId),
                         local,
                         remote,
                         remoteFile.bytes,
@@ -1140,7 +1148,7 @@ class SyncEngine internal constructor(
         require(sha256(bytes) == outbox.localSha256) { "Local manifest changed outside outbox" }
         return uploadConfirmed(
             bookId,
-            MANIFEST_PATH,
+            bookStore.manifestName(bookId),
             bytes,
             rootPath,
             lock,
@@ -1282,10 +1290,15 @@ class SyncEngine internal constructor(
             is ManifestUploadExpectation.Exact -> manifestExpectation.file
         }
         val revision = try {
-            gateway.uploadManifestConditionally(rootPath, bytes, expectedRemote, lock, beforeTransaction)
+            val manifestName = bookStore.manifestName(bookId)
+            if (manifestName == BookPaths.MANIFEST_NAME) {
+                gateway.uploadManifestConditionally(rootPath, bytes, expectedRemote, lock, beforeTransaction)
+            } else {
+                gateway.uploadNamedManifestConditionally(rootPath, manifestName, bytes, expectedRemote, lock, beforeTransaction)
+            }
         } catch (changed: YandexDiskError.ConcurrentRemoteChange) {
             changed.observed?.let { recordChangedManifest(bookId, it) }
-                ?: missingBase(bookId, MANIFEST_PATH, "Remote manifest disappeared during conditional publication")
+                ?: missingBase(bookId, bookStore.manifestName(bookId), "Remote manifest disappeared during conditional publication")
             return true
         }
         confirmRemote(bookId, path, bytes, revision)
@@ -1299,9 +1312,8 @@ class SyncEngine internal constructor(
         rootPath: String,
         expectation: ManifestUploadExpectation,
     ): Boolean {
-        val entry = gateway.listFolder(rootPath)
-            .filter { it.type == "file" && it.name == MANIFEST_PATH }
-            .singleOrNull()
+        val entry = selectRemoteManifest(gateway.listFolder(rootPath))
+        if (entry != null && entry.name != bookStore.manifestName(bookId)) return false
         return when (expectation) {
             ManifestUploadExpectation.Absent -> {
                 if (entry == null) {
@@ -1313,7 +1325,7 @@ class SyncEngine internal constructor(
             }
             is ManifestUploadExpectation.Exact -> {
                 if (entry == null) {
-                    missingBase(bookId, MANIFEST_PATH, "Remote manifest changed or disappeared during synchronization")
+                    missingBase(bookId, bookStore.manifestName(bookId), "Remote manifest changed or disappeared during synchronization")
                     false
                 } else {
                     val current = gateway.download(entry.path)
@@ -1338,7 +1350,7 @@ class SyncEngine internal constructor(
         conflicts.replace(
             bookId,
             SyncConflict.Manifest(
-                MANIFEST_PATH,
+                bookStore.manifestName(bookId),
                 bookStore.readManifest(bookId),
                 remote,
                 remoteFile.bytes,
@@ -1437,7 +1449,6 @@ class SyncEngine internal constructor(
     }
 
     private companion object {
-        const val MANIFEST_PATH = ".pocket-editor.json"
         const val REVIEW_SUFFIX = ".review.json"
     }
 

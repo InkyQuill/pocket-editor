@@ -7,7 +7,7 @@ const [galleyRoot, bookRoot] = process.argv.slice(2);
 const { decodeManifest, encodeManifest, decodeReview, encodeReview, classifyReview } = await import(
   pathToFileURL(resolve(galleyRoot, 'packages/pocket-format/src/index.ts')).href
 );
-const manifestPath = resolve(bookRoot, '.pocket-editor.json');
+const manifestPath = resolve(bookRoot, '.spine');
 const manifest = decodeManifest(readFileSync(manifestPath, 'utf8'));
 const chapter = manifest.chapters.find((value) => value.path === 'chapter-01.md');
 const reviewPath = resolve(bookRoot, 'chapter-01.review.json');

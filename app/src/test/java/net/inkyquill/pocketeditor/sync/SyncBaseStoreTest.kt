@@ -59,6 +59,22 @@ class SyncBaseStoreTest {
     }
 
     @Test
+    fun `spine and legacy have independent durable merge bases`() {
+        val root = Files.createTempDirectory("sync-base-spine").toFile()
+        try {
+            val store = AtomicSyncBaseStore(root)
+            store.write(BOOK_ID, ".pocket-editor.json", byteArrayOf(1), "legacy")
+            store.write(BOOK_ID, ".spine", byteArrayOf(2), "spine")
+            store.delete(BOOK_ID, ".pocket-editor.json")
+            val reread = AtomicSyncBaseStore(root)
+            assertNull(reread.read(BOOK_ID, ".pocket-editor.json"))
+            assertArrayEquals(byteArrayOf(2), reread.read(BOOK_ID, ".spine")?.bytes)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `directory fsync happens after rename and status is reported`() {
         val root = Files.createTempDirectory("sync-bases-order").toFile()
         val events = mutableListOf<String>()

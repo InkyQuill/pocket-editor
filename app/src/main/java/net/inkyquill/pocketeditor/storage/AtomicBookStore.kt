@@ -36,6 +36,7 @@ internal fun interface DirectoryFsync {
 }
 
 interface BookStore {
+    fun manifestName(bookId: String): String = BookPaths.MANIFEST_NAME
     suspend fun readSource(bookId: String, path: String): ByteArray
     suspend fun readManifest(bookId: String): BookManifest
     suspend fun writeManifest(bookId: String, value: BookManifest): LocalRevision
@@ -62,6 +63,8 @@ class AtomicBookStore internal constructor(
         beforeReplace: (temporary: File, target: File) -> Unit,
     ) : this(paths, beforeReplace, PlatformDirectoryFsync)
 
+    override fun manifestName(bookId: String): String = paths.manifest(bookId).name
+
     override suspend fun readSource(bookId: String, path: String): ByteArray =
         paths.source(bookId, path).readBytes()
 
@@ -71,13 +74,17 @@ class AtomicBookStore internal constructor(
     override suspend fun writeManifest(bookId: String, value: BookManifest): LocalRevision {
         require(value.bookId == bookId) { "Manifest book_id must match its cache directory" }
         val bytes = BookManifest.encode(value).toByteArray(StandardCharsets.UTF_8)
-        return replace(paths.manifest(bookId), BookPaths.MANIFEST_NAME, bytes)
+        val target = paths.manifest(bookId)
+        return replace(target, target.name, bytes)
     }
 
-    override suspend fun replaceDownloadedManifest(bookId: String, bytes: ByteArray): LocalRevision {
+    override suspend fun replaceDownloadedManifest(bookId: String, bytes: ByteArray): LocalRevision =
+        replaceDownloadedManifest(bookId, bytes, manifestName(bookId))
+
+    internal fun replaceDownloadedManifest(bookId: String, bytes: ByteArray, name: String): LocalRevision {
         val manifest = BookManifest.decode(StrictUtf8.decode(bytes, "Book manifest"))
         require(manifest.bookId == bookId) { "Manifest book_id must match its cache directory" }
-        return replace(paths.manifest(bookId), BookPaths.MANIFEST_NAME, bytes)
+        return replace(paths.manifest(bookId, name), name, bytes)
     }
 
     override suspend fun resolveReviewPath(bookId: String, sourcePath: String, otherPaths: Set<String>): String {
@@ -135,7 +142,7 @@ class AtomicBookStore internal constructor(
     }
 
     override suspend fun replaceDownloadedSource(bookId: String, path: String, bytes: ByteArray): LocalRevision {
-        require(path != BookPaths.MANIFEST_NAME && !path.endsWith(BookPaths.REVIEW_SUFFIX)) {
+        require(!BookPaths.isManifestName(path) && !path.endsWith(BookPaths.REVIEW_SUFFIX)) {
             "Source cache accepts canonical source files only"
         }
         return replace(paths.source(bookId, path), path, bytes)

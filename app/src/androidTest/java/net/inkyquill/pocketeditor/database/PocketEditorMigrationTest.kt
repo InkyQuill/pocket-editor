@@ -16,6 +16,23 @@ class PocketEditorMigrationTest {
     )
 
     @Test
+    fun versionSevenKeepsLegacyManifestIdentityAndPendingReview() {
+        val name = "migration-seven-to-eight"
+        helper.createDatabase(name, 7).use { database ->
+            database.execSQL("INSERT INTO book_roots (book_id, remote_root_path, local_directory, registered_at) VALUES ('$BOOK_ID', 'disk:/book', '/cache/$BOOK_ID', 10)")
+            database.execSQL("INSERT INTO outbox (book_id, path, local_sha256, state, attempts) VALUES ('$BOOK_ID', 'chapter.review.json', 'hash', 'PENDING', 0)")
+        }
+        helper.runMigrationsAndValidate(name, 8, true, PocketEditorDatabase.MIGRATION_7_8).use { database ->
+            database.query("SELECT manifest_name, legacy_manifest_present FROM book_roots").use {
+                org.junit.Assert.assertTrue(it.moveToFirst())
+                org.junit.Assert.assertEquals(".pocket-editor.json", it.getString(0))
+                org.junit.Assert.assertEquals(0, it.getInt(1))
+            }
+            assertRowCount(database, "outbox", 1)
+        }
+    }
+
+    @Test
     fun versionOneExportedSchemaCanBeCreatedAndValidated() {
         helper.createDatabase(DATABASE_NAME, 1).close()
         helper.runMigrationsAndValidate(DATABASE_NAME, 2, true, PocketEditorDatabase.MIGRATION_1_2).use { database ->

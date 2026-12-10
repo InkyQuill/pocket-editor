@@ -27,6 +27,8 @@ data class BookChapter(
     val cached: Boolean,
 )
 
+enum class ManifestAction { UPGRADE, REMOVE_DUPLICATE }
+
 data class BookSummary(
     val bookId: String,
     val title: String,
@@ -36,6 +38,8 @@ data class BookSummary(
     val fullyCached: Boolean = chapters.isNotEmpty() && chapters.all(BookChapter::cached),
     val recoveryError: String? = null,
     val needsRelink: Boolean = false,
+    val manifestAction: ManifestAction? = null,
+    val manifestManagedByEdda: Boolean = false,
 )
 
 data class ResumeLocation(
@@ -102,6 +106,7 @@ interface BookLibraryData {
     suspend fun persistResume(location: ResumeLocation)
     suspend fun opened(bookId: String)
     suspend fun rename(bookId: String, title: String): Unit = error("Renaming is not supported")
+    suspend fun manageManifest(bookId: String, removeDuplicate: Boolean): Unit = error("Manifest management is not supported")
     suspend fun discover(bookId: String): List<DiscoveryNotice>
     suspend fun add(bookId: String, path: String, position: Int)
     suspend fun replace(bookId: String, chapterId: String, path: String)
@@ -204,12 +209,12 @@ class BookLibraryController(
                 }
                 val previousReadiness = readinessByRoot.toMap()
                 loads.groupBy { it.remoteRootPath.normalizedRemotePath() }.forEach { (root, snapshots) ->
-                    readinessByRoot[root] = snapshots.any(ProgressiveLoadSnapshot::initialReady)
+                    readinessByRoot[root] = snapshots.any { it.readyForLibrary() }
                 }
                 mutableState.update { it.copy(books = refreshed, loads = loads) }
                 val pendingRoot = mutableState.value.pendingLoadRoot ?: return@collect
                 val ready = loads.firstOrNull { snapshot ->
-                    snapshot.remoteRootPath.normalizedRemotePath() == pendingRoot && snapshot.initialReady
+                    snapshot.remoteRootPath.normalizedRemotePath() == pendingRoot && snapshot.readyForLibrary()
                 } ?: return@collect
                 if (previousReadiness[pendingRoot] == true) return@collect
                 val current = mutableState.value
@@ -217,6 +222,10 @@ class BookLibraryController(
                     return@collect
                 }
                 val book = refreshed.singleOrNull { it.bookId == ready.bookId } ?: return@collect
+                if (book.chapters.isEmpty()) {
+                    mutableState.update { it.copy(destination = BookDestination.Books, pendingLoadRoot = null) }
+                    return@collect
+                }
                 val first = book.chapters.firstOrNull()?.takeIf(BookChapter::cached) ?: return@collect
                 publishAutoOpen(book, first, pendingRoot, navigationIntentGeneration.get())
             }
@@ -227,7 +236,7 @@ class BookLibraryController(
         val books = data.books()
         val loads = data.currentLoads()
         loads.groupBy { it.remoteRootPath.normalizedRemotePath() }.forEach { (root, snapshots) ->
-            readinessByRoot[root] = snapshots.any(ProgressiveLoadSnapshot::initialReady)
+            readinessByRoot[root] = snapshots.any { it.readyForLibrary() }
         }
         val readableBooks = books.filter { book ->
             book.chapters.isNotEmpty() && book.recoveryError == null && (
@@ -304,9 +313,13 @@ class BookLibraryController(
                 error = null,
             )
         }
-        if (load.initialReady && navigationIntentGeneration.get() == intent) {
+        if (load.readyForLibrary() && navigationIntentGeneration.get() == intent) {
             val book = data.books().singleOrNull { it.bookId == load.bookId }
             val first = book?.chapters?.firstOrNull()?.takeIf(BookChapter::cached)
+            if (book != null && book.chapters.isEmpty() && mutableState.value.pendingLoadRoot == root) {
+                val refreshed = data.books()
+                mutableState.update { it.copy(books = refreshed, destination = BookDestination.Books, pendingLoadRoot = null) }
+            }
             if (book != null && first != null && mutableState.value.pendingLoadRoot == root) {
                 publishAutoOpen(book, first, root, intent)
             }
@@ -498,6 +511,17 @@ class BookLibraryController(
             val trimmed = title.trim()
             if (trimmed.isEmpty()) throw BookLibraryUserError("Введите название книги")
             data.rename(bookId, trimmed)
+            val refreshed = data.books()
+            mutableState.update { it.copy(books = refreshed, error = null) }
+            saved = true
+        }
+        return saved
+    }
+
+    suspend fun manageManifest(bookId: String, action: ManifestAction): Boolean {
+        var saved = false
+        runCatchingIo {
+            data.manageManifest(bookId, action == ManifestAction.REMOVE_DUPLICATE)
             val refreshed = data.books()
             mutableState.update { it.copy(books = refreshed, error = null) }
             saved = true
@@ -753,6 +777,9 @@ class BookLibraryController(
             )
         }
     }
+
+    private fun ProgressiveLoadSnapshot.readyForLibrary(): Boolean =
+        initialReady || (totalFiles == 0 && phase == net.inkyquill.pocketeditor.load.ProgressiveLoadPhase.COMPLETE)
 
     private fun AppearancePreference.normalized() = copy(textScale = textScale.coerceIn(MIN_TEXT_SCALE, MAX_TEXT_SCALE))
     private fun String.normalizedRemotePath() = trim().trimEnd('/')

@@ -33,7 +33,7 @@ class RecoveryScanner(
             .filter(File::isDirectory)
             .sortedBy(File::getName)
             .forEach { directory ->
-                val manifestFile = File(directory, BookPaths.MANIFEST_NAME)
+                val manifestFile = BookPaths.manifestIn(directory)
                 if (!manifestFile.isFile) return@forEach
                 val manifest = runCatching {
                     BookManifest.decode(StrictUtf8.decode(manifestFile.readBytes(), "Book manifest"))
@@ -56,6 +56,7 @@ class RecoveryScanner(
                             remoteRootPath = null,
                             localDirectory = directory.absolutePath,
                             registeredAt = now(),
+                            manifestName = manifestFile.name,
                         ),
                     )
                     recoveredRegistrations++
@@ -63,7 +64,7 @@ class RecoveryScanner(
 
                 val durableFiles = directory.listFiles()
                     .orEmpty()
-                    .filter { file -> file.isFile && (file.name == BookPaths.MANIFEST_NAME || file.name.endsWith(BookPaths.REVIEW_SUFFIX)) }
+                    .filter { file -> file.isFile && (file.name == manifestFile.name || file.name.endsWith(BookPaths.REVIEW_SUFFIX)) }
                     .sortedBy(File::getName)
                 val deferredReviewPaths = syncDao.pendingDeletions(manifest.bookId).mapTo(mutableSetOf()) { it.reviewPath }
                 durableFiles.forEach { file ->
@@ -112,7 +113,7 @@ class RecoveryScanner(
     private suspend fun registerInvalidArtifact(directory: File): Unit? {
         val bookId = runCatching { UUID.fromString(directory.name).toString() }.getOrNull() ?: return null
         if (bookDao.getRoot(bookId) != null) return null
-        bookDao.upsertRoot(BookRootEntity(bookId, null, directory.absolutePath, now()))
+        bookDao.upsertRoot(BookRootEntity(bookId, null, directory.absolutePath, now(), BookPaths.manifestIn(directory).name))
         return Unit
     }
 

@@ -9,7 +9,12 @@ class BookPaths(val root: File) {
         return File(root, bookId)
     }
 
-    fun manifest(bookId: String): File = File(bookDirectory(bookId), MANIFEST_NAME)
+    fun manifest(bookId: String): File = manifestIn(bookDirectory(bookId))
+
+    fun manifest(bookId: String, name: String): File {
+        require(isManifestName(name))
+        return child(bookId, name)
+    }
 
     fun source(bookId: String, path: String): File = child(bookId, path)
 
@@ -33,7 +38,16 @@ class BookPaths(val root: File) {
     }
 
     companion object {
+        const val SPINE_NAME = ".spine"
         const val MANIFEST_NAME = ".pocket-editor.json"
+        fun isManifestName(name: String): Boolean = name == SPINE_NAME || name == MANIFEST_NAME
+
+        fun manifestIn(directory: File): File {
+            val spine = File(directory, SPINE_NAME)
+            return if (java.nio.file.Files.exists(spine.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) spine
+                else File(directory, MANIFEST_NAME)
+        }
+
         const val REVIEW_SUFFIX = ".review.json"
         /** Canonical first; the legacy full-source name remains a supported identity. */
         fun reviewCandidates(sourcePath: String): List<String> =

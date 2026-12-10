@@ -130,6 +130,7 @@ class AppContainer private constructor(context: Context) {
         PocketEditorDatabase.MIGRATION_4_5,
         PocketEditorDatabase.MIGRATION_5_6,
         PocketEditorDatabase.MIGRATION_6_7,
+        PocketEditorDatabase.MIGRATION_7_8,
     ).build()
     val bookPaths = BookPaths(File(applicationContext.noBackupFilesDir, "books"))
     val bookStore = AtomicBookStore(bookPaths)
@@ -167,7 +168,9 @@ class AppContainer private constructor(context: Context) {
     }
     val syncMonitor = BookSyncMonitor(
         applicationScope,
-        RemoteRevisionProbe(gateway, bookStore, metadata, syncEligibility),
+        RemoteRevisionProbe(gateway, bookStore, metadata, syncEligibility) { bookId ->
+            database.bookDao().getRoot(bookId)?.legacyManifestPresent ?: false
+        },
         syncScheduler::enqueue,
     )
     val connectivityObserver = NetworkConnectivityObserver(applicationContext)
@@ -248,6 +251,7 @@ class AppContainer private constructor(context: Context) {
             )
         },
         eligibility = syncEligibility,
+        refreshManifestBinding = { bookId -> libraryData.refreshManifestBinding(bookId) },
         progressiveSpine = { bookId, rows ->
             progressiveLoads.replaceManifestSpine(bookId, rows)
         },
@@ -292,7 +296,7 @@ class AppContainer private constructor(context: Context) {
             try {
                 recoverAppState(
                     installRecovery = installRecovery,
-                    recoverLibrary = startupRecovery::recover,
+                    recoverLibrary = libraryData::recoverBeforeSync,
                     promoteLegacy = progressiveLoader::migrateLegacyDrafts,
                     reconcileProgressiveRequests = progressiveLoader::reconcileDiscoveryRequests,
                 )
@@ -305,7 +309,7 @@ class AppContainer private constructor(context: Context) {
     }
     val readingPositions = ReadingPositionCoordinator(applicationScope, readerRepository::saveReadingPosition)
     val reviewDraftStore = ReviewDraftStore(RoomReviewDraftPersistence(database.draftDao()))
-    val libraryData = RoomYandexBookLibraryData(
+    val libraryData: RoomYandexBookLibraryData = RoomYandexBookLibraryData(
         gateway = gateway,
         store = bookStore,
         paths = bookPaths,

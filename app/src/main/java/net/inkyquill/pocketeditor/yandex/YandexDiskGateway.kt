@@ -1,5 +1,6 @@
 package net.inkyquill.pocketeditor.yandex
 
+import net.inkyquill.pocketeditor.storage.BookPaths
 import java.io.IOException
 import java.security.MessageDigest
 import java.time.Instant
@@ -321,9 +322,21 @@ class OkHttpYandexDiskGateway(
         ownedLock: SyncLock,
         beforeTransaction: suspend () -> Boolean,
     ): String {
-        val manifestPath = childPath(rootPath, MANIFEST_NAME)
+        return uploadNamedManifestConditionally(rootPath, MANIFEST_NAME, bytes, expected, ownedLock, beforeTransaction)
+    }
+
+    override suspend fun uploadNamedManifestConditionally(
+        rootPath: String,
+        name: String,
+        bytes: ByteArray,
+        expected: RemoteFile?,
+        ownedLock: SyncLock,
+        beforeTransaction: suspend () -> Boolean,
+    ): String {
+        require(BookPaths.isManifestName(name))
+        val manifestPath = childPath(rootPath, name)
         if (expected == null) {
-            recoverManifestPublication(rootPath, ownedLock)
+            recoverNamedManifestPublication(rootPath, name, ownedLock)
             if (!beforeTransaction()) throw YandexDiskError.PublicationPreconditionFailed()
             return try {
                 uploadCreateOnly(manifestPath, bytes)
@@ -333,9 +346,9 @@ class OkHttpYandexDiskGateway(
         }
 
         val transactionId = manifestTransactionId(expected.bytes, bytes)
-        val candidatePath = childPath(rootPath, ".pocket-editor.manifest.next.$transactionId")
-        val backupPath = childPath(rootPath, ".pocket-editor.manifest.previous.$transactionId")
-        val recovery = recoverManifestPublication(rootPath, ownedLock, resumableTransactionId = transactionId)
+        val candidatePath = childPath(rootPath, "${manifestArtifactPrefix(name)}next.$transactionId")
+        val backupPath = childPath(rootPath, "${manifestArtifactPrefix(name)}previous.$transactionId")
+        val recovery = recoverManifestPublication(rootPath, name, ownedLock, resumableTransactionId = transactionId)
         var resumedTransaction = recovery.resumable
         var publicationSource = recovery.retiredCandidate?.also { retired ->
             if (!retired.bytes.contentEquals(bytes)) throw YandexDiskError.UploadIncomplete()
@@ -373,7 +386,7 @@ class OkHttpYandexDiskGateway(
                 val freshGeneration = nextManifestArtifactIndex(listOfNotNull(attemptGeneration))
                 val freshRetiredPath = childPath(
                     rootPath,
-                    ".pocket-editor.manifest.retired.$transactionId.${manifestContentDigest(bytes)}.$freshGeneration",
+                    "${manifestArtifactPrefix(name)}retired.$transactionId.${manifestContentDigest(bytes)}.$freshGeneration",
                 )
                 moveCreateOnlyAndFence(checkNotNull(publicationSource), freshRetiredPath, bytes)
                 publicationSource = freshRetiredPath
@@ -384,11 +397,11 @@ class OkHttpYandexDiskGateway(
                 revalidateCanonical(manifestPath, expected)
                 val provisionalPath = childPath(
                     rootPath,
-                    ".pocket-editor.manifest.provisional.$transactionId.${checkNotNull(attemptGeneration)}",
+                    "${manifestArtifactPrefix(name)}provisional.$transactionId.${checkNotNull(attemptGeneration)}",
                 )
                 val provisional = moveCreateOnlyAndObserve(manifestPath, provisionalPath)
                 val transitionPath = nextTransitionPath(
-                    rootPath,
+                    rootPath, name,
                     transactionId,
                     manifestContentDigest(provisional.bytes),
                 )
@@ -412,7 +425,7 @@ class OkHttpYandexDiskGateway(
             return published.revision
         } catch (failure: Throwable) {
             val recoveryFailure = runCatching {
-                withContext(NonCancellable) { recoverManifestPublication(rootPath, ownedLock) }
+                withContext(NonCancellable) { recoverNamedManifestPublication(rootPath, name, ownedLock) }
             }.exceptionOrNull()
             if (recoveryFailure != null) failure.addSuppressed(recoveryFailure)
             throw failure
@@ -420,26 +433,32 @@ class OkHttpYandexDiskGateway(
     }
 
     override suspend fun recoverManifestPublication(rootPath: String, ownedLock: SyncLock) {
-        recoverManifestPublication(rootPath, ownedLock, resumableTransactionId = null)
+        recoverNamedManifestPublication(rootPath, MANIFEST_NAME, ownedLock)
+    }
+
+    override suspend fun recoverNamedManifestPublication(rootPath: String, name: String, ownedLock: SyncLock) {
+        require(BookPaths.isManifestName(name))
+        recoverManifestPublication(rootPath, name, ownedLock, resumableTransactionId = null)
     }
 
     private suspend fun recoverManifestPublication(
         rootPath: String,
+        name: String,
         ownedLock: SyncLock,
         resumableTransactionId: String?,
     ): ManifestRecoveryResult {
         verifyOwnership(rootPath, ownedLock)
-        val manifestPath = childPath(rootPath, MANIFEST_NAME)
+        val manifestPath = childPath(rootPath, name)
         repeat(completionAttempts) { attempt ->
             val entries = listFolder(rootPath).filter { it.type == "file" }
-            val transactions = entries.mapNotNull { authenticatedArtifactName(rootPath, it) }
+            val transactions = entries.mapNotNull { authenticatedArtifactName(rootPath, name, it) }
                 .groupBy({ it.first }, { it.second })
                 .toSortedMap()
             if (transactions.isEmpty()) return ManifestRecoveryResult.NotResumable
             val activeTransactions = transactions.filterValues { artifacts ->
                 artifacts.any { it is TransactionArtifact.Next || it is TransactionArtifact.Retired }
             }
-            val canonicalEntry = entries.singleOrNull { it.name == MANIFEST_NAME }
+            val canonicalEntry = entries.singleOrNull { it.name == name }
             if (activeTransactions.isEmpty()) {
                 if (canonicalEntry != null) return ManifestRecoveryResult.NotResumable
                 throw YandexDiskError.UploadIncomplete()
@@ -509,7 +528,7 @@ class OkHttpYandexDiskGateway(
                         val transitionIndex = nextManifestArtifactIndex(transitions.map { it.index })
                         val authenticatedPath = childPath(
                             rootPath,
-                            ".pocket-editor.manifest.transition.$transactionId." +
+                            "${manifestArtifactPrefix(name)}transition.$transactionId." +
                                 "${manifestContentDigest(provisional.bytes)}.$transitionIndex",
                         )
                         moveCreateOnlyAndFence(provisional.path, authenticatedPath, provisional.bytes)
@@ -708,9 +727,14 @@ class OkHttpYandexDiskGateway(
         throw lastFailure ?: YandexDiskError.UploadIncomplete()
     }
 
-    private fun authenticatedArtifactName(rootPath: String, entry: RemoteEntry): Pair<String, TransactionArtifact>? {
+    private fun manifestArtifactPrefix(name: String): String =
+        if (name == BookPaths.SPINE_NAME) ".pocket-editor.spine." else ".pocket-editor.manifest."
+
+    private fun authenticatedArtifactName(rootPath: String, manifestName: String, entry: RemoteEntry): Pair<String, TransactionArtifact>? {
         if (entry.path != childPath(rootPath, entry.name)) return null
-        val name = parseManifestRecoveryArtifactName(entry.name) ?: return null
+        val prefix = manifestArtifactPrefix(manifestName)
+        if (!entry.name.startsWith(prefix)) return null
+        val name = parseManifestRecoveryArtifactName(".pocket-editor.manifest." + entry.name.removePrefix(prefix)) ?: return null
         val artifact = when (name) {
             is ManifestRecoveryArtifactName.Previous -> TransactionArtifact.Previous(entry.path)
             is ManifestRecoveryArtifactName.Next -> TransactionArtifact.Next(entry.path)
@@ -724,13 +748,13 @@ class OkHttpYandexDiskGateway(
         return name.transactionId to artifact
     }
 
-    private suspend fun nextTransitionPath(rootPath: String, transactionId: String, contentDigest: String): String {
+    private suspend fun nextTransitionPath(rootPath: String, manifestName: String, transactionId: String, contentDigest: String): String {
         val indexes = listFolder(rootPath)
-            .mapNotNull { authenticatedArtifactName(rootPath, it)?.takeIf { pair -> pair.first == transactionId }?.second }
+            .mapNotNull { authenticatedArtifactName(rootPath, manifestName, it)?.takeIf { pair -> pair.first == transactionId }?.second }
             .filterIsInstance<TransactionArtifact.Transition>()
             .map(TransactionArtifact.Transition::index)
         val nextIndex = nextManifestArtifactIndex(indexes)
-        return childPath(rootPath, ".pocket-editor.manifest.transition.$transactionId.$contentDigest.$nextIndex")
+        return childPath(rootPath, "${manifestArtifactPrefix(manifestName)}transition.$transactionId.$contentDigest.$nextIndex")
     }
 
     private suspend fun revalidateCanonical(path: String, expected: RemoteFile) {

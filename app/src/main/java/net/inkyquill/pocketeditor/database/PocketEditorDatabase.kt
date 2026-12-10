@@ -28,7 +28,7 @@ import net.inkyquill.pocketeditor.load.ProgressiveLoadPhase
         ProgressiveLoadFileEntity::class,
         SearchEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 @TypeConverters(DatabaseConverters::class)
@@ -42,6 +42,13 @@ abstract class PocketEditorDatabase : RoomDatabase() {
     abstract fun searchDao(): SearchDao
 
     companion object {
+        val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE book_roots ADD COLUMN manifest_name TEXT NOT NULL DEFAULT '.pocket-editor.json'")
+                db.execSQL("ALTER TABLE book_roots ADD COLUMN legacy_manifest_present INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

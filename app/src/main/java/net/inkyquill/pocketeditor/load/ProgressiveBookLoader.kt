@@ -34,6 +34,7 @@ import net.inkyquill.pocketeditor.yandex.RemoteEntry
 import net.inkyquill.pocketeditor.yandex.RemoteFile
 import net.inkyquill.pocketeditor.yandex.YandexDiskError
 import net.inkyquill.pocketeditor.source.BookGateway
+import net.inkyquill.pocketeditor.source.selectRemoteManifest
 
 data class ProgressiveBookSeed(
     val manifest: BookManifest,
@@ -41,6 +42,8 @@ data class ProgressiveBookSeed(
     val files: List<ProgressiveLoadFileEntity>,
     val rawBinder: Boolean,
     val remoteManifest: RemoteFile?,
+    val manifestName: String = BookPaths.MANIFEST_NAME,
+    val legacyManifestPresent: Boolean = false,
 )
 
 fun interface ProgressiveSeedInstaller {
@@ -438,6 +441,9 @@ class ProgressiveBookLoader private constructor(
                 throw failure
             }
         }
+        if (!successorRequired && installed.totalFiles == 0) {
+            dependencies.onProgressiveComplete(installed.bookId, installed.remoteRootPath)
+        }
         dependencies.discoveryCheckpoint(DiscoveryCheckpoint.BEFORE_DELETE)
         if (!requests.deleteIfGeneration(request.remoteRootPath, request.requestId, request.generation)) {
             if (ownedByRequest && successorRequired) dependencies.scheduler.cancel(installed.bookId)
@@ -750,9 +756,7 @@ class ProgressiveBookLoader private constructor(
 
     private suspend fun buildSeed(root: String, entries: List<RemoteEntry>): ProgressiveBookSeed {
         val files = entries.filter { it.type == "file" }
-        val manifestEntries = files.filter { it.name == BookPaths.MANIFEST_NAME }
-        require(manifestEntries.size <= 1) { "Book folder contains duplicate manifests" }
-        val manifestEntry = manifestEntries.singleOrNull()
+        val manifestEntry = selectRemoteManifest(entries)
         return if (manifestEntry != null) buildManifestSeed(root, files, manifestEntry) else buildRawSeed(root, files)
     }
 
@@ -786,6 +790,7 @@ class ProgressiveBookLoader private constructor(
             },
             rawBinder = true,
             remoteManifest = null,
+            manifestName = BookPaths.SPINE_NAME,
         )
     }
 
@@ -796,7 +801,6 @@ class ProgressiveBookLoader private constructor(
     ): ProgressiveBookSeed {
         val remoteManifest = gateway.download(manifestEntry.path)
         val manifest = BookManifest.decode(StrictUtf8.decode(remoteManifest.bytes, "Book manifest"))
-        require(manifest.chapters.isNotEmpty()) { "Book manifest has no chapters" }
         val normalizedEntries = entries.map { it to normalizedRelativePath(it.name) }
         require(normalizedEntries.map { it.second }.distinct().size == normalizedEntries.size) {
             "Remote paths collide after Unicode normalization"
@@ -811,7 +815,9 @@ class ProgressiveBookLoader private constructor(
                 null, ProgressiveLoadFileState.PENDING, initialPriority(index), remoteName = entry.name,
             )
         }
-        return ProgressiveBookSeed(manifest, root, rows, rawBinder = false, remoteManifest = remoteManifest)
+        return ProgressiveBookSeed(manifest, root, rows, rawBinder = false, remoteManifest = remoteManifest, manifestName = manifestEntry.name,
+            legacyManifestPresent = manifestEntry.name == BookPaths.SPINE_NAME && entries.any { it.name == BookPaths.MANIFEST_NAME },
+        )
     }
 
     companion object {
