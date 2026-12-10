@@ -16,6 +16,7 @@ import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import net.inkyquill.pocketeditor.anchor.AnchorFactory
 import net.inkyquill.pocketeditor.book.BookDiscovery
+import net.inkyquill.pocketeditor.book.BookManifest
 import net.inkyquill.pocketeditor.book.ChapterProposal
 import net.inkyquill.pocketeditor.book.DiscoveryFile
 import net.inkyquill.pocketeditor.review.Anchor
@@ -137,6 +138,16 @@ class DesktopExchangeTest {
         val cases = root.getValue("cases").jsonArray.map { element -> exchangeCase(element.jsonObject) }
         return buildJsonObject {
             put("cases", JsonArray(cases))
+            root["manifestCases"]?.let { section ->
+                put("manifests", JsonArray(section.jsonArray.map { element ->
+                    val case = element.jsonObject
+                    val manifest = BookManifest.decode(case.string("manifest"))
+                    buildJsonObject {
+                        put("name", case.string("name"))
+                        put("manifest", BookManifest.encode(manifest))
+                    }
+                }))
+            }
             root["anchorCases"]?.let { section ->
                 put("anchors", JsonArray(section.jsonArray.map { anchorCaseOutput(it.jsonObject) }))
             }
